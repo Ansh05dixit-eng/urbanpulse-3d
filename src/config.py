@@ -69,6 +69,36 @@ REQUEST_TIMEOUT = 20    # seconds to wait before giving up on one HTTP call
 MAX_RETRIES = 3         # how many times to retry a failed call
 RETRY_BACKOFF = 2.0     # wait 2s, then 4s, then 8s between retries
 
+# How much history to download each run. 7 past days gives Phase 3 enough
+# rows to build lag features (we lose the first 24 hours to the lags).
+PAST_DAYS = 7
+FORECAST_DAYS = 2       # 48 hours of future rows, so tomorrow's run overlaps
+
+# We ask the API for UTC timestamps and convert only for display.
+API_TIMEZONE = "UTC"
+DISPLAY_TIMEZONE = "Asia/Kolkata"   # IST, used by the dashboard in Phase 5
+
+# --------------------------------------------------------------------------
+# 4b. PHYSICAL VALIDITY RANGES  (data quality guard, used in Phase 1)
+# --------------------------------------------------------------------------
+# A sensor or an API glitch sometimes returns -999 or 99999. Training a model
+# on that ruins it, so anything outside these ranges is treated as missing.
+# Format: column_name -> (lowest_plausible, highest_plausible)
+VALUE_RANGES = {
+    "pm2_5": (0.0, 2000.0),
+    "pm10": (0.0, 3000.0),
+    "carbon_monoxide": (0.0, 20000.0),
+    "nitrogen_dioxide": (0.0, 2000.0),
+    "sulphur_dioxide": (0.0, 2000.0),
+    "ozone": (0.0, 2000.0),
+    "us_aqi": (0.0, 500.0),
+    "temperature_2m": (-60.0, 60.0),
+    "relative_humidity_2m": (0.0, 100.0),
+    "wind_speed_10m": (0.0, 150.0),
+    "precipitation": (0.0, 500.0),
+    "surface_pressure": (800.0, 1100.0),
+}
+
 # --------------------------------------------------------------------------
 # 5. FORECASTING SETTINGS (used from Phase 3 onwards)
 # --------------------------------------------------------------------------
