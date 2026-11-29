@@ -3,10 +3,10 @@
 Live Indian city air-quality (AQI) forecaster, health-alert bot and interactive
 3D WebGL dashboard. 100% Python, 100% free stack.
 
-> **Status: Phase 3 complete — ingestion, SQLite and the PM2.5 forecaster.**
-> Later phases add Telegram alerts, the 3D dashboard and deployment. This
-> README becomes the recruiter-ready version in Phase 7 (architecture diagram,
-> measured metrics, 3D screenshots).
+> **Status: Phase 4 complete — ingestion, SQLite, the forecaster and 6-hourly
+> automation with Telegram alerts.** Later phases add the 3D dashboard and
+> deployment. This README becomes the recruiter-ready version in Phase 7
+> (architecture diagram, measured metrics, 3D screenshots).
 
 ## Planned stack (all free / open-source)
 
@@ -33,13 +33,16 @@ urbanpulse-3d/
 │   ├── db.py            # SQLite schema + queries       [done]
 │   ├── features.py      # lag + weather features        [done]
 │   ├── train.py         # train / evaluate / save       [done]
-│   └── alerts.py        # Telegram alerts               (Phase 4)
+│   └── alerts.py        # Telegram alerts + simulator   [done]
 ├── tests/
 │   ├── conftest.py      # puts the project root on sys.path
 │   ├── test_ingest.py   # 27 offline tests + 1 opt-in live test
 │   ├── test_db.py       # 33 tests: schema, dedupe, analytics
 │   ├── test_features.py # 24 tests: lags, leakage guards, time split
-│   └── test_train.py    # 22 tests: metrics maths, training, artifacts
+│   ├── test_train.py    # 22 tests: metrics maths, training, artifacts
+│   └── test_alerts.py   # 40 tests: threshold, cooldown, Telegram, workflow
+├── .github/workflows/pipeline.yml   # 6-hourly ingest -> load -> train -> alert
+├── .env.example         # which secrets to create (never commit .env)
 ├── app.py               # Streamlit 3D dashboard       (Phase 5)
 └── requirements.txt
 ```
@@ -214,6 +217,73 @@ it recursively, and error compounds with distance.
 - No holiday/Diwali/stubble-burning calendar features yet.
 - Model selection uses RMSE on a single small test window; a rolling-origin
 backtest is the correct next step once months of data exist.
+
+## Phase 4 — 6-hourly automation + Telegram alerts (done)
+
+### What runs automatically
+
+`.github/workflows/pipeline.yml` runs every 6 hours (`0 */6 * * *`) and on
+manual dispatch, in this order:
+
+1. `python -m src.ingest` — fetch the last 7 days for six cities
+2. `python -m src.db` — load into SQLite (`INSERT OR IGNORE`, so overlap is free)
+3. `python -m src.train` — retrain both models, rewrite `models/metrics.json`
+4. `python -m src.alerts` — Telegram message if any city is above AQI 200
+5. Upload `data/urbanpulse.db` + `metrics.json` as a workflow artifact
+
+**Runners are ephemeral**, so the database and models are restored from the
+Actions cache (`urbanpulse-state-*`) instead of being committed to Git. If the
+cache is ever evicted, the next run simply starts empty and the 7-day ingestion
+window refills the database by itself — recovery needs no manual step.
+
+### Try it locally, without spamming anyone
+
+```bash
+python -m src.alerts --dry-run                         # real data, nothing sent
+python -m src.alerts --simulate-aqi 285 --simulate-city Delhi   # no DB, no network
+python -m src.alerts --require-credentials             # exit 2 if secrets are missing
+```
+
+Actual dry-run output on the real database:
+
+```
+[DRY RUN] Nothing will be sent.
+URBANPULSE AIR QUALITY ALERT
+Generated: 2026-11-29 14:40 UTC
+Threshold: AQI above 200
+
+Delhi      AQI 228  Poor         PM2.5  156.5 ug/m3
+           latest reading 2026-11-30T23:00:00Z
+
+1 of 6 tracked cities above the threshold.
+Source: Open-Meteo (free) | urbanpulse-3d
+```
+
+### The two rules that keep alerts useful
+
+- **Cooldown, not spam.** A successful send is logged in `alerts_sent`, and
+  that city is suppressed for `ALERT_COOLDOWN_HOURS` (6). One polluted day
+  produces a handful of messages, not 28.
+- **Failures don't silence you.** A failed delivery is logged with status
+  `failed` and deliberately does **not** start a cooldown, so a network blip
+  cannot swallow the next real alert.
+
+Dry runs never write to `alerts_sent` — testing can never create a false
+cooldown. Verified: after a dry run, simulator and credentials-free run, the
+`alerts_sent` table still had **0 rows**.
+
+### Setting up your bot (5 minutes, free)
+
+1. Telegram → **@BotFather** → `/newbot` → copy the token.
+2. Telegram → **@userinfobot** → copy your numeric `Id`.
+3. Locally: copy `.env.example` to `.env`, fill both values (`.env` is git-ignored).
+4. For CI: GitHub → **Settings → Secrets and variables → Actions → New
+   repository secret**, add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+
+Until the secrets exist, the workflow falls back to `--simulate-aqi 285`, so a
+fresh clone gets a **green** run with a visible sample alert instead of a
+confusing red X. Scheduled workflows only run on the default branch, so merge
+before expecting the cron to fire.
 
 ## Data source
 

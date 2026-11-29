@@ -1,0 +1,110 @@
+name: UrbanPulse 6-hourly pipeline
+
+# Runs every 6 hours (00:00, 06:00, 12:00, 18:00 UTC) and on demand.
+# Free tier: scheduled workflows on public repos cost nothing.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never let two runs write the database at the same time.
+concurrency:
+  group: urbanpulse-pipeline
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      # Repository secrets. Empty strings when you have not added them yet, which
+      # makes the alert step fall back to the offline simulator below.
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # GitHub runners are ephemeral. The database and models are restored from
+      # the Actions cache instead of being committed, so the repo stays small.
+      # If the cache is evicted the pipeline simply starts from an empty database
+      # and the 7-day ingestion window refills it automatically.
+      - name: Restore the previous database and models
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/urbanpulse.db
+            models
+          key: urbanpulse-state-${{ github.run_id }}
+          restore-keys: |
+            urbanpulse-state-
+
+      - name: Ingest the last 7 days from Open-Meteo
+        run: python -m src.ingest
+
+      - name: Load the CSV into SQLite
+        run: python -m src.db
+
+      - name: Retrain the PM2.5 models
+        run: python -m src.train
+
+      # With secrets configured this sends real Telegram alerts (respecting the
+      # 6-hour cooldown). Without them it rehearses the message offline, so a
+      # brand-new fork still shows a green run instead of a confusing red X.
+      - name: Check the AQI alert threshold
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
+            echo "::notice::Telegram secrets are not set - running the offline simulator."
+            python -m src.alerts --simulate-aqi 285 --simulate-city Delhi
+          else
+            python -m src.alerts
+          fi
+
+      - name: Show pipeline state
+        run: |
+          python - <<'PY'
+          from src import db, train
+
+          connection = db.connect()
+          print("row counts:", db.count_rows(connection))
+          print("alerts logged:", connection.execute("SELECT COUNT(*) FROM alerts_sent").fetchone()[0])
+          connection.close()
+          print("trained cities:", sorted(train.load_metrics().get("cities", {})))
+          PY
+
+      - name: Save the database and models for the next run
+        if: always() && hashFiles('data/urbanpulse.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/urbanpulse.db
+            models
+          key: urbanpulse-state-${{ github.run_id }}
+
+      # Keeps the latest measured accuracy and data available to download from
+      # the Actions tab, which is handy for the Phase 7 report screenshots.
+      - name: Upload the database and metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: urbanpulse-state
+          path: |
+            data/urbanpulse.db
+            models/metrics.json
+          retention-days: 14
+          if-no-files-found: warn

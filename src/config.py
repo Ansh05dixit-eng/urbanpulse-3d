@@ -122,6 +122,10 @@ AQI_BANDS = [
 # The Telegram bot only speaks up when a city crosses this value (Phase 4).
 ALERT_AQI_THRESHOLD = 200
 
+# After a successful alert for a city, stay quiet for this many hours, so a
+# polluted week does not turn into 28 identical messages.
+ALERT_COOLDOWN_HOURS = 6
+
 # PM2.5 (µg/m³) that the WHO considers the safe 24-hour limit.
 PM25_WHO_LIMIT = 15.0
 

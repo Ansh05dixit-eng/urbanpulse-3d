@@ -94,6 +94,23 @@ CREATE TABLE IF NOT EXISTS readings (
 CREATE INDEX IF NOT EXISTS idx_readings_city_time
     ON readings (city_id, observed_at DESC);
 
+-- Alert log: one row per city per alert attempt. Phase 4 uses it to avoid
+-- sending the same city to Telegram every 6 hours while it stays polluted.
+CREATE TABLE IF NOT EXISTS alerts_sent (
+    alert_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    city        TEXT    NOT NULL,          -- denormalised on purpose: an audit log
+    observed_at TEXT    NOT NULL,          -- reading that triggered the alert
+    aqi         REAL    NOT NULL,
+    pm2_5       REAL,
+    sent_at     TEXT    NOT NULL,
+    status      TEXT    NOT NULL,          -- sent | failed
+    message_id  TEXT,                      -- Telegram's message id, for tracing
+    note        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_city_sent
+    ON alerts_sent (city, sent_at DESC);
+
 -- Audit trail: one row per load attempt (Phase 4 reads this to alert on failures).
 CREATE TABLE IF NOT EXISTS ingest_runs (
     run_id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -303,8 +320,13 @@ def load_csv(
     return stats
 
 
-def _now_iso() -> str:
+def utc_now_iso() -> str:
+    """Current UTC time in the one canonical string format used everywhere."""
     return pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Kept as a private alias so existing calls read naturally.
+_now_iso = utc_now_iso
 
 
 def _log_run(
@@ -574,7 +596,65 @@ def get_alert_candidates(
 
 
 # --------------------------------------------------------------------------
-# 4. Command line entry point
+# 4. Alert log (Phase 4)
+# --------------------------------------------------------------------------
+def record_alert(
+    connection: sqlite3.Connection,
+    *,
+    city: str,
+    observed_at: str,
+    aqi: float,
+    pm2_5: float | None,
+    status: str,
+    message_id: str | None = None,
+    note: str | None = None,
+    sent_at: str | None = None,
+) -> int:
+    """Write one alert attempt to the log and return its id.
+
+    ``status`` is 'sent' for a real Telegram delivery and 'failed' when the
+    API refused it. Dry runs are never written, so testing can never create a
+    false cooldown for the next real run.
+    """
+    with connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO alerts_sent
+                (city, observed_at, aqi, pm2_5, sent_at, status, message_id, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                city, observed_at, float(aqi), None if pm2_5 is None else float(pm2_5),
+                sent_at or utc_now_iso(), status, message_id, note,
+            ),
+        )
+    return int(cursor.lastrowid)
+
+
+def get_last_alert(
+    connection: sqlite3.Connection,
+    city: str,
+    *,
+    since: str | None = None,
+    statuses: Sequence[str] = ("sent",),
+) -> sqlite3.Row | None:
+    """Most recent logged alert for one city, optionally only after ``since``.
+
+    Only rows with a status in ``statuses`` count. The default 'sent' means a
+    failed delivery never blocks the next attempt.
+    """
+    placeholders = ", ".join(["?"] * len(statuses))
+    sql = f"SELECT * FROM alerts_sent WHERE city = ? AND status IN ({placeholders})"
+    params: list = [city, *statuses]
+    if since is not None:
+        sql += " AND sent_at >= ?"
+        params.append(since)
+    sql += " ORDER BY sent_at DESC, alert_id DESC LIMIT 1"
+    return connection.execute(sql, params).fetchone()
+
+
+# --------------------------------------------------------------------------
+# 5. Command line entry point
 # --------------------------------------------------------------------------
 def main(argv: Sequence[str] | None = None) -> int:
     """Create the schema, load the CSV, then print the analytics report."""
