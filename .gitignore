@@ -30,6 +30,10 @@ data/*.db-wal
 data/*.sqlite
 data/*.csv
 data/*.json
+
+# The ONE data file that is committed: the cold-start snapshot the hosted
+# dashboard loads when its container has no database (see src/bootstrap.py).
+!data/seed_readings.csv
 models/*.joblib
 models/*.pkl
 

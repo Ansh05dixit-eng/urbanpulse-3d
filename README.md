@@ -3,10 +3,11 @@
 Live Indian city air-quality (AQI) forecaster, email alerting and interactive
 3D WebGL dashboard. 100% Python, 100% free stack.
 
-> **Status: Phase 5 complete — ingestion, SQLite, the forecaster, 6-hourly
-> automation with email alerts and the 3D Streamlit dashboard.** Next: deploy
-> to Streamlit Community Cloud, then turn this into the recruiter-ready README
-> (architecture diagram, measured metrics, 3D screenshots).
+> **Status: Phases 1-5 complete, Phase 6 deployment prepared.** Ingestion,
+> SQLite, the forecaster, 6-hourly email alerts, the 3D dashboard, and the
+> cold-start bootstrap that lets a fresh container host itself. This README
+> becomes the recruiter-ready version in Phase 7 (architecture diagram,
+> measured metrics, 3D screenshots).
 
 ## Planned stack (all free / open-source)
 
@@ -24,7 +25,7 @@ Live Indian city air-quality (AQI) forecaster, email alerting and interactive
 ```
 urbanpulse-3d/
 ├── .github/workflows/   # scheduled automation        (Phase 4)
-├── data/                # SQLite database + CSV reports (git-ignored)
+├── data/                # SQLite + reports (git-ignored) + committed seed CSV
 ├── models/              # trained model artifacts      (git-ignored)
 ├── scripts/             # setup + one-off run helpers
 ├── src/
@@ -34,7 +35,8 @@ urbanpulse-3d/
 │   ├── features.py      # lag + weather features        [done]
 │   ├── train.py         # train / evaluate / save       [done]
 │   ├── alerts.py        # email alerts (SMTP) + simulator [done]
-│   └── forecast.py      # recursive 24h forecast        [done]
+│   ├── forecast.py      # recursive 24h forecast        [done]
+│   └── bootstrap.py     # cold-start seed + training    [done]
 ├── tests/
 │   ├── conftest.py      # puts the project root on sys.path
 │   ├── test_ingest.py   # 27 offline tests + 1 opt-in live test
@@ -42,7 +44,8 @@ urbanpulse-3d/
 │   ├── test_features.py # 24 tests: lags, leakage guards, time split
 │   ├── test_train.py    # 22 tests: metrics maths, training, artifacts
 │   ├── test_alerts.py   # 55 tests: threshold, cooldown, email, workflow
-│   └── test_forecast.py # 13 tests: rebuilt features, recursion, clipping
+│   ├── test_forecast.py # 13 tests: rebuilt features, recursion, clipping
+│   └── test_bootstrap.py# 15 tests: seed export, cold start, live refresh
 ├── .github/workflows/pipeline.yml   # 6-hourly ingest -> load -> train -> alert
 ├── .env.example         # which secrets to create (never commit .env)
 ├── .streamlit/          # committed dark theme for the dashboard
@@ -305,6 +308,77 @@ Until the secrets exist, the workflow falls back to `--simulate-aqi 285`, so a
 fresh clone gets a **green** run with a visible sample alert instead of a
 confusing red X. Scheduled workflows only run on the default branch, so merge
 before expecting the cron to fire.
+
+## Phase 5 — 3D dashboard (done)
+
+`app.py` is one Streamlit page: a PyDeck extruded-column AQI map, a Plotly 3D
+wind × humidity × PM2.5 cloud (one dot per city-hour), KPI cards with CSS 3D
+depth, a city ranking table, a recursive 24-hour forecast with the measured MAE
+printed beside it, an offline alert simulator and a CSV export.
+
+```bash
+streamlit run app.py --server.address 127.0.0.1     # http://127.0.0.1:8501
+python -m src.forecast --city Delhi --horizon 24    # the same forecast in a terminal
+```
+
+The 24-hour curve feeds the 1-hour model its own predictions (`src/forecast.py`):
+the 18 features are rebuilt at every step from the growing history, weather is
+held at the last observed hour, and predictions are clipped to the physical
+range. Error compounds with distance, so the page prints the model's measured
+test-window MAE next to the chart instead of hiding it.
+
+## Phase 6 — deployment (Streamlit Community Cloud)
+
+### The problem: Git deliberately has no database and no models
+
+`data/*.db` and `models/*.joblib` are git-ignored, so a fresh clone — exactly
+what Streamlit Community Cloud builds — has nothing to draw.
+
+### The solution: one committed seed + cold-start provisioning
+
+`data/seed_readings.csv` (1,296 rows, 115 KB, six cities, 2026-11-22 →
+2026-11-30 UTC) is the only data file in Git. On the first page load
+`src/bootstrap.py`:
+
+1. sees the database is empty → loads the seed through the same Phase 2 loader
+   (`INSERT OR IGNORE`, so repeating it can never duplicate rows);
+2. sees no `models/pm25_*.joblib` → retrains all six cities from SQLite;
+3. hands a ready database to the dashboard.
+
+Measured in a genuinely empty folder (no database, no models):
+
+| Step | Result |
+|---|---|
+| seed rows loaded | 1,296 (6 cities, 0 rejected) |
+| models trained | 6 / 6, `metrics.json` rewritten |
+| Delhi model after retrain | linear regression, MAE **7.72** — identical to Phase 3 |
+| 3-hour forecast | 154.97 → 155.51 → 157.10 ug/m3 |
+
+```bash
+python -m src.bootstrap                 # what the hosted app runs on first load
+python -m src.bootstrap --export-seed   # refresh the committed snapshot after new data
+python -m src.bootstrap --refresh       # pull live Open-Meteo data, then retrain
+```
+
+A warm container skips both steps because the files already exist. `--refresh`
+is also a sidebar button, because a demo that claims to be live should be able
+to prove it on demand.
+
+### Deploy it
+
+1. Repository is already on GitHub: `Ansh05dixit-eng/urbanpulse-3d` (public).
+2. Open <https://share.streamlit.io> → **Sign in with GitHub**.
+3. **Create app** → **Deploy a public app from GitHub**.
+4. Repository `Ansh05dixit-eng/urbanpulse-3d`, branch `main`, main file path `app.py`.
+5. **Advanced settings** → Python **3.11** (matches the pinned wheels in `requirements.txt`).
+6. **Deploy**. The build installs the ten pinned packages, then the container
+   seeds and trains once — expect 2-4 minutes.
+7. Check in an incognito window: map renders, drag rotates it, the forecast
+   changes with the city dropdown, CSV downloads.
+
+No secrets are needed to deploy: the dashboard only reads, and email sending
+happens in the GitHub Action. The container filesystem is ephemeral, so after a
+reboot the app repeats the cold start — which is why the seed is committed.
 
 ## Data source
 

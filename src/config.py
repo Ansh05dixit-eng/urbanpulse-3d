@@ -119,7 +119,7 @@ AQI_BANDS = [
     (401, 500, "Severe", "#7030a0"),
 ]
 
-# The Telegram bot only speaks up when a city crosses this value (Phase 4).
+# The alert email only goes out when a city crosses this value (Phase 4).
 ALERT_AQI_THRESHOLD = 200
 
 # After a successful alert for a city, stay quiet for this many hours, so a

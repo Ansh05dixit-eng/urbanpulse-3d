@@ -32,7 +32,7 @@ import plotly.graph_objects as go
 import pydeck as pdk
 import streamlit as st
 
-from src import alerts, config, db, forecast, train
+from src import alerts, bootstrap, config, db, forecast, train
 
 # A dark CARTO basemap needs no Mapbox token, so the free budget stays free.
 CARTO_DARK = "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json"
@@ -204,6 +204,19 @@ def load_metrics() -> dict:
     return train.load_metrics()
 
 
+@st.cache_resource(show_spinner=False)
+def load_bootstrap() -> dict:
+    """One-time cold-start provisioning, kept for the life of the process.
+
+    ``st.cache_resource`` (not ``cache_data``) is the right tool here: this has
+    side effects - a database file and model files - and must run exactly once
+    per container, not on every widget click. On Streamlit Community Cloud the
+    container starts empty, so this loads data/seed_readings.csv and trains the
+    six models before the first chart is drawn.
+    """
+    return bootstrap.ensure_ready()
+
+
 # --------------------------------------------------------------------------
 # 3. Small formatting helpers
 # --------------------------------------------------------------------------
@@ -242,7 +255,7 @@ def panel(title: str, note: str) -> None:
 # 4. Page setup
 # --------------------------------------------------------------------------
 st.set_page_config(
-    page_title="UrbanPulse 2.0 - 3D air quality",
+    page_title="UrbanPulse - Air quality",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -260,6 +273,22 @@ horizon = st.sidebar.slider(
 if st.sidebar.button("Refresh from SQLite", width="stretch"):
     st.cache_data.clear()
     st.rerun()
+
+if st.sidebar.button("Fetch live data + retrain", width="stretch"):
+    with st.spinner("Calling Open-Meteo and retraining six models ..."):
+        try:
+            refresh_report = bootstrap.refresh_from_api()
+        except Exception as exc:  # noqa: BLE001 - show the reason instead of crashing
+            st.sidebar.error(f"Live refresh failed: {exc}")
+        else:
+            st.session_state["live_refresh_note"] = (
+                f"Live refresh added {refresh_report['rows_inserted']} readings "
+                f"(db now {refresh_report['readings']}) and retrained "
+                f"{len(refresh_report['cities'])} models."
+            )
+            load_bootstrap.clear()
+            st.cache_data.clear()
+            st.rerun()
 st.sidebar.caption(
     "Free stack: Open-Meteo API, SQLite, scikit-learn, PyDeck, Plotly and "
     "Streamlit. No paid keys anywhere."
@@ -274,7 +303,7 @@ with st.sidebar.expander("What the 3D view is showing"):
 st.markdown(
     """
     <div class="hero">
-        <h1>UrbanPulse 2.0 &mdash; 3D air quality command centre</h1>
+        <h1>UrbanPulse &mdash; Air quality command centre</h1>
         <p>
             Six Indian cities, hourly PM2.5, weather and a machine-learning
             forecast, refreshed every 6 hours by a scheduled GitHub Action.
@@ -285,6 +314,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+setup = load_bootstrap()
 snapshot, kpis, cloud, last_run, alerts_sent, rolling = load_dashboard(window_hours)
 
 # --------------------------------------------------------------------------
@@ -306,6 +336,19 @@ run_note = (
     if not last_run.empty
     else "no load logged"
 )
+
+if setup["database"]["status"] == "seeded":
+    st.info(
+        f"Cold start: SQLite was empty, so {setup['database']['readings']} readings "
+        f"were loaded from `data/seed_readings.csv` and "
+        f"{len(setup['models']['cities'])} models were trained. "
+        "Use **Fetch live data + retrain** in the sidebar to pull the current week "
+        "from Open-Meteo; the 6-hourly GitHub Action writes the durable copy."
+    )
+
+live_note = st.session_state.pop("live_refresh_note", None)
+if live_note:
+    st.success(live_note)
 
 st.markdown(
     f"""
@@ -359,7 +402,7 @@ kpi_card(
     "Cities over AQI 200",
     f"{above_threshold}",
     f"of {len(snapshot)}",
-    f"Telegram alert threshold: {config.ALERT_AQI_THRESHOLD}",
+    f"Alert threshold: {config.ALERT_AQI_THRESHOLD}",
     "#ff6600" if above_threshold else "#00b050",
 )
 
@@ -572,7 +615,7 @@ else:
 # --------------------------------------------------------------------------
 panel(
     "Alert simulator",
-    "Rehearse exactly what the Telegram bot would say. This panel never sends a message.",
+    "Rehearse exactly what the alert email would say. This panel never sends a message.",
 )
 
 with st.expander("Open the simulator", expanded=False):
@@ -667,6 +710,6 @@ with accuracy_col:
 
 st.markdown('<div class="section-rule"></div>', unsafe_allow_html=True)
 st.caption(
-    "UrbanPulse 2.0 (3D) | data: Open-Meteo | storage: SQLite | "
+    "UrbanPulse | data: Open-Meteo | storage: SQLite | "
     "models: scikit-learn | UI: Streamlit + PyDeck + Plotly | 100% Python, Rs 0 budget"
 )

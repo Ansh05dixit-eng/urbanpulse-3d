@@ -95,7 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_readings_city_time
     ON readings (city_id, observed_at DESC);
 
 -- Alert log: one row per city per alert attempt. Phase 4 uses it to avoid
--- sending the same city to Telegram every 6 hours while it stays polluted.
+-- emailing the same city every 6 hours while it stays polluted.
 CREATE TABLE IF NOT EXISTS alerts_sent (
     alert_id    INTEGER PRIMARY KEY AUTOINCREMENT,
     city        TEXT    NOT NULL,          -- denormalised on purpose: an audit log
@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS alerts_sent (
     pm2_5       REAL,
     sent_at     TEXT    NOT NULL,
     status      TEXT    NOT NULL,          -- sent | failed
-    message_id  TEXT,                      -- Telegram's message id, for tracing
+    message_id  TEXT,                      -- email Message-ID, for tracing
     note        TEXT
 );
 
@@ -662,7 +662,7 @@ def record_alert(
 ) -> int:
     """Write one alert attempt to the log and return its id.
 
-    ``status`` is 'sent' for a real Telegram delivery and 'failed' when the
+    ``status`` is 'sent' for a real email delivery and 'failed' when the
     API refused it. Dry runs are never written, so testing can never create a
     false cooldown for the next real run.
     """
