@@ -18,6 +18,9 @@ htmlcov/
 !.env.example
 .streamlit/secrets.toml
 
+# Local dev-server log/PID files (never needed on GitHub)
+.logs/
+
 # ---------------------------------------------------------------- generated data
 # The SQLite database and trained models are rebuilt by the pipeline,
 # so they stay out of Git (they would bloat every commit).

@@ -570,6 +570,56 @@ def get_wind_vs_pm25(
     )
 
 
+def get_recent_readings(
+    connection: sqlite3.Connection,
+    hours: int = 72,
+) -> pd.DataFrame:
+    """The last ``hours`` hours of every city - the 3D weather cloud.
+
+    The Phase 5 scatter plot needs many points (one per city per hour) rather
+    than six snapshots, otherwise "wind x humidity x PM2.5" is just six dots.
+    The cutoff is relative to the newest stored reading, so the chart still
+    works when the project is opened days after the last cron run.
+    """
+    if hours < 1:
+        raise ValueError("hours must be at least 1")
+
+    latest = connection.execute("SELECT MAX(observed_at) AS latest FROM readings").fetchone()
+    if latest is None or latest["latest"] is None:
+        return _read(
+            connection,
+            """SELECT c.name AS city, r.observed_at, r.pm2_5, r.us_aqi,
+                      r.wind_speed_10m, r.relative_humidity_2m, r.temperature_2m
+               FROM readings r JOIN cities c ON c.city_id = r.city_id WHERE 1 = 0""",
+        )
+
+    cutoff = (
+        pd.Timestamp(latest["latest"]) - pd.Timedelta(hours=int(hours))
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return _read(
+        connection,
+        """
+        SELECT
+            c.name                 AS city,
+            r.observed_at,
+            r.pm2_5,
+            r.us_aqi,
+            r.wind_speed_10m,
+            r.relative_humidity_2m,
+            r.temperature_2m
+        FROM readings r
+        JOIN cities c ON c.city_id = r.city_id
+        WHERE r.observed_at >= ?
+          AND r.pm2_5 IS NOT NULL
+          AND r.wind_speed_10m IS NOT NULL
+          AND r.relative_humidity_2m IS NOT NULL
+        ORDER BY r.observed_at, c.name
+        """,
+        (cutoff,),
+    )
+
+
 def get_alert_candidates(
     connection: sqlite3.Connection,
     threshold: float = config.ALERT_AQI_THRESHOLD,

@@ -1,0 +1,12 @@
+# Streamlit looks for this file automatically when it starts.
+# A dark base makes the 3D columns and the translucent cards read clearly,
+# and it is committed so Streamlit Community Cloud renders the same theme.
+[theme]
+base = "dark"
+primaryColor = "#3fa9f5"
+backgroundColor = "#0a111c"
+secondaryBackgroundColor = "#132033"
+textColor = "#e8f2ff"
+
+[browser]
+gatherUsageStats = false
