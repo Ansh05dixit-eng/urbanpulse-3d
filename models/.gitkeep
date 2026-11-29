@@ -1,0 +1,2 @@
+# This file only exists so Git keeps the (empty) models/ folder.
+# Trained .joblib model files are ignored by .gitignore.

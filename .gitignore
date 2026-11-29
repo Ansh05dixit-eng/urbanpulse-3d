@@ -1,0 +1,41 @@
+# ---------------------------------------------------------------- Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ---------------------------------------------------------------- testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ---------------------------------------------------------------- secrets
+# NEVER commit tokens. .env.example is committed instead.
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# ---------------------------------------------------------------- generated data
+# The SQLite database and trained models are rebuilt by the pipeline,
+# so they stay out of Git (they would bloat every commit).
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.sqlite
+data/*.csv
+data/*.json
+models/*.joblib
+models/*.pkl
+
+# ---------------------------------------------------------------- OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# ---------------------------------------------------------------- streamlit
+.streamlit/secrets.toml

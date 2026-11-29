@@ -1,0 +1,8 @@
+# Keep line endings consistent so Git stops warning about CRLF on Windows.
+* text=auto eol=lf
+
+# These files must stay exactly as-is.
+*.png binary
+*.jpg binary
+*.joblib binary
+*.db binary
