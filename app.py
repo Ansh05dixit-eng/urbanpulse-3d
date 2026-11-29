@@ -615,7 +615,7 @@ with st.expander("Open the simulator", expanded=False):
 
     st.caption(
         "Sending for real happens only in the GitHub Action, using repository "
-        "secrets. No token exists in this app or in the repo."
+        "secrets over SMTP. No password exists in this app or in the repo."
     )
 
 # --------------------------------------------------------------------------

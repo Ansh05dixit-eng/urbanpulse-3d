@@ -1,9 +1,9 @@
 """Phase 4 tests - threshold logic, cooldown, formatting, delivery and workflow.
 
 The alert path is the part of a project that can embarrass you in public:
-spamming a group chat, or staying silent when the air is dangerous. So it gets
-the same treatment as the model - every branch tested offline with a fake
-Telegram session and no network.
+spamming an inbox, or staying silent when the air is dangerous. So it gets the
+same treatment as the model - every branch tested offline with a fake SMTP
+client and no network.
 
 Run:
     python -m pytest tests/test_alerts.py -v
@@ -11,6 +11,7 @@ Run:
 
 from __future__ import annotations
 
+import smtplib
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,36 +24,47 @@ from src import alerts, config, db
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "pipeline.yml"
 
+SETTINGS = alerts.EmailSettings(
+    sender="urbanpulse@example.com",
+    recipient="owner@example.com",
+    password="app-password",
+)
+
 
 # --------------------------------------------------------------------------
 # Test doubles
 # --------------------------------------------------------------------------
-class FakeResponse:
-    def __init__(self, payload, status_code=200, text=""):
-        self._payload = payload
-        self.status_code = status_code
-        self.text = text or str(payload)
+class FakeSMTP:
+    """Stands in for smtplib.SMTP_SSL: records instead of sending."""
 
-    def json(self):
-        if isinstance(self._payload, Exception):
-            raise self._payload
-        return self._payload
+    def __init__(self, fail_at: str | None = None, error: Exception | None = None):
+        self.fail_at = fail_at
+        self.error = error
+        self.login_args: tuple[str, str] | None = None
+        self.messages: list = []
+        self.quit_called = False
+
+    def login(self, user, password):
+        if self.fail_at == "login":
+            raise self.error
+        self.login_args = (user, password)
+
+    def send_message(self, message):
+        if self.fail_at == "send":
+            raise self.error
+        self.messages.append(message)
+
+    def quit(self):
+        self.quit_called = True
 
 
-class FakeSession:
-    """Records the request instead of calling Telegram."""
-
-    def __init__(self, response=None):
-        self.response = response or FakeResponse({"ok": True, "result": {"message_id": 42, "date": 1}})
-        self.calls: list[dict] = []
-
-    def post(self, url, json=None, timeout=None):
-        self.calls.append({"url": url, "json": json, "timeout": timeout})
-        return self.response
+def factory_for(client: FakeSMTP):
+    """An smtp_factory that always returns the same fake client."""
+    return lambda settings, timeout: client
 
 
-def ok_response(message_id=42):
-    return FakeResponse({"ok": True, "result": {"message_id": message_id, "date": 1700000000}})
+def broken_factory(settings, timeout):
+    raise OSError("connection refused")
 
 
 # --------------------------------------------------------------------------
@@ -64,7 +76,7 @@ def seed(tmp_path, rows, city="Delhi"):
     db.init_db(connection)
 
     records = []
-    for index, (stamp, aqi) in enumerate(rows):
+    for stamp, aqi in rows:
         records.append(
             {
                 "city": city,
@@ -92,7 +104,7 @@ def seed(tmp_path, rows, city="Delhi"):
 @pytest.fixture()
 def polluted(tmp_path):
     """Delhi latest hour is AQI 250, Mumbai latest hour is AQI 120."""
-    connection = seed(tmp_path, [("2026-11-30T22:00:00Z", 90), ("2026-11-30T23:00:00Z", 250)], city="Delhi")
+    connection = seed(tmp_path, [("2026-11-30T22:00:00Z", 90), ("2026-11-30T23:00:00Z", 250)])
     mumbai = pd.DataFrame(
         [
             {
@@ -152,7 +164,7 @@ def test_band_boundaries_follow_the_cpcb_table():
 
 
 # --------------------------------------------------------------------------
-# 2. Message formatting
+# 2. Message formatting (plain text + HTML)
 # --------------------------------------------------------------------------
 def test_message_contains_city_aqi_band_and_pm25():
     candidate = alerts.candidate_from_reading("Delhi", "2026-11-30T23:00:00Z", 250, 156.5)
@@ -174,6 +186,11 @@ def test_message_is_pure_ascii():
     assert alerts.build_alert_text([candidate]).isascii()
 
 
+def test_message_is_ascii_even_with_the_email_subject():
+    candidate = alerts.candidate_from_reading("Bengaluru", "2026-11-30T23:00:00Z", 310, 210.0)
+    assert alerts.build_subject([candidate]).isascii()
+
+
 def test_message_handles_missing_pm25():
     candidate = alerts.candidate_from_reading("Delhi", "2026-11-30T23:00:00Z", 250, None)
     assert "n/a" in alerts.build_alert_text([candidate])
@@ -193,6 +210,43 @@ def test_message_lists_every_city():
 
 def test_empty_message_for_no_candidates():
     assert alerts.build_alert_text([]) == ""
+    assert alerts.build_alert_html([]) == ""
+    assert alerts.build_subject([]) == ""
+
+
+def test_subject_names_the_worst_city_for_a_single_alert():
+    candidate = alerts.candidate_from_reading("Delhi", "t", 228, 156.5)
+    assert alerts.build_subject([candidate]) == "[UrbanPulse] Delhi AQI 228 (Poor)"
+
+
+def test_subject_counts_the_cities_for_multiple_alerts():
+    candidates = [
+        alerts.candidate_from_reading("Delhi", "t1", 250, 156.5),
+        alerts.candidate_from_reading("Mumbai", "t2", 210, 100.0),
+    ]
+    subject = alerts.build_subject(candidates, threshold=200)
+
+    assert "2 cities above AQI 200" in subject
+    assert "Delhi worst at 250" in subject
+
+
+def test_html_body_is_a_styled_table_with_the_band_colour():
+    candidate = alerts.candidate_from_reading("Delhi", "2026-11-30T23:00:00Z", 250, 156.5)
+    body = alerts.build_alert_html([candidate], threshold=200, total_cities=6)
+
+    assert "<table" in body
+    assert "Delhi" in body
+    assert "156.5 ug/m3" in body
+    assert config.aqi_colour(250) in body, "the AQI pill must use the CPCB colour"
+    assert "1 of 6 tracked cities" in body
+
+
+def test_html_body_escapes_anything_from_the_database():
+    candidate = alerts.candidate_from_reading("<b>Delhi</b>", "t", 250, 10.0)
+    body = alerts.build_alert_html([candidate])
+
+    assert "<b>Delhi</b>" not in body
+    assert "&lt;b&gt;Delhi&lt;/b&gt;" in body
 
 
 # --------------------------------------------------------------------------
@@ -260,78 +314,192 @@ def test_negative_cooldown_is_rejected(polluted):
 
 
 # --------------------------------------------------------------------------
-# 4. Telegram delivery
+# 4. Settings read from the environment
 # --------------------------------------------------------------------------
-def test_send_posts_the_right_url_and_payload():
-    session = FakeSession(ok_response(message_id=99))
+def test_settings_defaults_to_gmail_ssl():
+    settings = alerts.EmailSettings.from_env({})
 
-    result = alerts.send_telegram("hello", token="abc", chat_id="123", session=session)
-
-    assert result["message_id"] == 99
-    call = session.calls[0]
-    assert call["url"] == "https://api.telegram.org/botabc/sendMessage"
-    assert call["json"]["chat_id"] == "123"
-    assert call["json"]["text"] == "hello"
-    assert call["json"]["disable_web_page_preview"] is True
+    assert settings.host == "smtp.gmail.com"
+    assert settings.port == 465
+    assert settings.use_ssl is True
+    assert settings.is_configured is False, "empty secrets must not look configured"
 
 
-def test_send_raises_when_telegram_returns_ok_false():
-    session = FakeSession(FakeResponse({"ok": False, "description": "chat not found"}))
+def test_settings_read_every_variable():
+    settings = alerts.EmailSettings.from_env(
+        {
+            "ALERT_EMAIL_FROM": " me@gmail.com ",
+            "ALERT_EMAIL_TO": "owner@gmail.com",
+            "ALERT_EMAIL_PASSWORD": "abcdabcdabcdabcd",
+            "ALERT_SMTP_HOST": "smtp.zoho.in",
+            "ALERT_SMTP_PORT": "465",
+        }
+    )
 
-    with pytest.raises(alerts.TelegramError, match="chat not found"):
-        alerts.send_telegram("hello", token="abc", chat_id="123", session=session)
+    assert settings.sender == "me@gmail.com", "surrounding spaces are trimmed"
+    assert settings.is_configured is True
+    assert settings.host == "smtp.zoho.in"
 
 
-def test_send_raises_on_http_error():
-    session = FakeSession(FakeResponse({"ok": False}, status_code=502, text="bad gateway"))
-
-    with pytest.raises(alerts.TelegramError, match="HTTP 502"):
-        alerts.send_telegram("hello", token="abc", chat_id="123", session=session)
+def test_port_587_switches_to_starttls():
+    settings = alerts.EmailSettings.from_env({"ALERT_SMTP_PORT": "587"})
+    assert settings.use_ssl is False
 
 
-def test_send_raises_on_non_json_body():
-    session = FakeSession(FakeResponse(ValueError("not json")))
+def test_a_non_numeric_port_is_rejected_clearly():
+    with pytest.raises(alerts.EmailError, match="must be a number"):
+        alerts.EmailSettings.from_env({"ALERT_SMTP_PORT": "forty"})
 
-    with pytest.raises(alerts.TelegramError, match="non-JSON"):
-        alerts.send_telegram("hello", token="abc", chat_id="123", session=session)
+
+def test_an_impossible_port_is_rejected():
+    with pytest.raises(alerts.EmailError, match="between 1 and 65535"):
+        alerts.EmailSettings.from_env({"ALERT_SMTP_PORT": "70000"})
+
+
+# --------------------------------------------------------------------------
+# 5. Delivery over SMTP
+# --------------------------------------------------------------------------
+def test_send_builds_the_message_and_logs_in():
+    client = FakeSMTP()
+
+    result = alerts.send_email(
+        "hello", settings=SETTINGS, subject="[UrbanPulse] test", smtp_factory=factory_for(client)
+    )
+
+    assert result["ok"] is True
+    assert result["message_id"].startswith("<")
+    assert client.login_args == ("urbanpulse@example.com", "app-password")
+    message = client.messages[0]
+    assert message["Subject"] == "[UrbanPulse] test"
+    assert message["From"] == "urbanpulse@example.com"
+    assert message["To"] == "owner@example.com"
+    assert message["Message-ID"] == result["message_id"]
+    assert message["Date"] is not None
+
+
+def test_send_includes_a_plain_and_an_html_part():
+    client = FakeSMTP()
+
+    alerts.send_email(
+        "plain body",
+        settings=SETTINGS,
+        subject="s",
+        html_body="<p>html body</p>",
+        smtp_factory=factory_for(client),
+    )
+
+    message = client.messages[0]
+    assert message.get_content_type() == "multipart/alternative"
+    assert message.get_body(("plain",)).get_content().strip() == "plain body"
+    assert message.get_body(("html",)).get_content().strip() == "<p>html body</p>"
+    assert message.get_body(("plain",)).get_content_type() == "text/plain"
 
 
 def test_send_requires_credentials():
+    empty = alerts.EmailSettings(sender="", recipient="", password="")
+
     with pytest.raises(alerts.AlertError, match="required"):
-        alerts.send_telegram("hello", token="", chat_id="123", session=FakeSession())
+        alerts.send_email("hello", settings=empty, subject="s", smtp_factory=factory_for(FakeSMTP()))
 
 
 def test_send_refuses_an_empty_message():
     with pytest.raises(alerts.AlertError, match="empty"):
-        alerts.send_telegram("   ", token="abc", chat_id="123", session=FakeSession())
+        alerts.send_email("   ", settings=SETTINGS, subject="s", smtp_factory=factory_for(FakeSMTP()))
 
 
-def test_send_wraps_network_errors():
-    class BrokenSession:
-        def post(self, *args, **kwargs):
-            raise alerts.requests.Timeout("too slow")
+def test_send_refuses_a_missing_subject():
+    with pytest.raises(alerts.AlertError, match="subject"):
+        alerts.send_email("hello", settings=SETTINGS, subject="  ", smtp_factory=factory_for(FakeSMTP()))
 
-    with pytest.raises(alerts.TelegramError, match="network error"):
-        alerts.send_telegram("hello", token="abc", chat_id="123", session=BrokenSession())
+
+def test_send_wraps_a_rejected_login():
+    client = FakeSMTP(
+        fail_at="login",
+        error=smtplib.SMTPAuthenticationError(535, b"Username and Password not accepted"),
+    )
+
+    with pytest.raises(alerts.EmailError, match="SMTP delivery failed"):
+        alerts.send_email("hello", settings=SETTINGS, subject="s", smtp_factory=factory_for(client))
+
+
+def test_send_wraps_a_rejected_message():
+    client = FakeSMTP(fail_at="send", error=smtplib.SMTPServerDisconnected("gone"))
+
+    with pytest.raises(alerts.EmailError, match="SMTP delivery failed"):
+        alerts.send_email("hello", settings=SETTINGS, subject="s", smtp_factory=factory_for(client))
+
+
+def test_send_wraps_a_connection_failure():
+    with pytest.raises(alerts.EmailError, match="connection refused"):
+        alerts.send_email("hello", settings=SETTINGS, subject="s", smtp_factory=broken_factory)
+
+
+def test_the_connection_is_closed_even_when_sending_fails():
+    client = FakeSMTP(fail_at="send", error=smtplib.SMTPException("nope"))
+
+    with pytest.raises(alerts.EmailError):
+        alerts.send_email("hello", settings=SETTINGS, subject="s", smtp_factory=factory_for(client))
+
+    assert client.quit_called is True, "a leaked socket would eventually exhaust connections"
+
+
+def test_port_465_connects_over_ssl(monkeypatch):
+    opened = {}
+
+    class FakeSSL:
+        def __init__(self, host, port, timeout=None):
+            opened["args"] = (host, port, timeout)
+
+    monkeypatch.setattr(alerts.smtplib, "SMTP_SSL", FakeSSL)
+
+    alerts._open_smtp(SETTINGS, timeout=10)
+
+    assert opened["args"] == ("smtp.gmail.com", 465, 10)
+
+
+def test_port_587_upgrades_with_starttls(monkeypatch):
+    client = FakeSMTP()
+    client.ehlo_calls = 0
+    client.starttls_called = False
+
+    def ehlo():
+        client.ehlo_calls += 1
+
+    def starttls():
+        client.starttls_called = True
+
+    client.ehlo = ehlo
+    client.starttls = starttls
+    monkeypatch.setattr(alerts.smtplib, "SMTP", lambda host, port, timeout=None: client)
+
+    settings = alerts.EmailSettings("a@b.c", "d@e.f", "pw", port=587)
+    alerts._open_smtp(settings, timeout=10)
+
+    assert client.starttls_called is True
+    assert client.ehlo_calls == 2, "EHLO before and after the TLS upgrade"
 
 
 # --------------------------------------------------------------------------
-# 5. run(): the whole path
+# 6. run(): the whole path
 # --------------------------------------------------------------------------
 def test_run_dry_run_sends_nothing_and_writes_nothing(polluted):
-    session = FakeSession()
-    summary = alerts.run(polluted, threshold=200, dry_run=True, token="t", chat_id="1", session=session)
+    client = FakeSMTP()
+    summary = alerts.run(
+        polluted, threshold=200, dry_run=True, settings=SETTINGS, smtp_factory=factory_for(client)
+    )
 
     assert summary["status"] == "dry_run"
     assert summary["sent"] == 0
     assert summary["text"] and "Delhi" in summary["text"]
-    assert session.calls == [], "dry run must never call Telegram"
+    assert client.messages == [], "dry run must never connect to the mail server"
     assert polluted.execute("SELECT COUNT(*) FROM alerts_sent").fetchone()[0] == 0
 
 
 def test_run_sends_and_logs_the_alert(polluted):
-    session = FakeSession(ok_response(message_id=555))
-    summary = alerts.run(polluted, threshold=200, token="t", chat_id="1", session=session)
+    client = FakeSMTP()
+    summary = alerts.run(
+        polluted, threshold=200, settings=SETTINGS, smtp_factory=factory_for(client)
+    )
 
     assert summary["status"] == "ok"
     assert summary["sent"] == 1
@@ -339,11 +507,12 @@ def test_run_sends_and_logs_the_alert(polluted):
     assert row["city"] == "Delhi"
     assert row["aqi"] == pytest.approx(250.0)
     assert row["status"] == "sent"
-    assert row["message_id"] == "555"
+    assert row["message_id"].startswith("<"), "the Message-ID is logged for tracing"
+    assert client.messages[0]["Subject"] == "[UrbanPulse] Delhi AQI 250 (Poor)"
 
 
 def test_run_skips_cleanly_without_credentials(polluted):
-    summary = alerts.run(polluted, threshold=200, token=None, chat_id=None)
+    summary = alerts.run(polluted, threshold=200, settings=None)
 
     assert summary["status"] == "skipped_no_credentials"
     assert summary["text"], "the message is still built so the log explains itself"
@@ -351,11 +520,13 @@ def test_run_skips_cleanly_without_credentials(polluted):
 
 
 def test_run_records_a_failed_delivery(polluted):
-    session = FakeSession(FakeResponse({"ok": False, "description": "blocked"}))
-    summary = alerts.run(polluted, threshold=200, token="t", chat_id="1", session=session)
+    client = FakeSMTP(fail_at="login", error=smtplib.SMTPAuthenticationError(535, b"blocked"))
+    summary = alerts.run(
+        polluted, threshold=200, settings=SETTINGS, smtp_factory=factory_for(client)
+    )
 
     assert summary["status"] == "failed"
-    assert "blocked" in summary["error"]
+    assert "SMTP delivery failed" in summary["error"]
     statuses = [row["status"] for row in polluted.execute("SELECT status FROM alerts_sent")]
     assert statuses == ["failed"]
 
@@ -363,7 +534,7 @@ def test_run_records_a_failed_delivery(polluted):
 def test_run_reports_no_alerts_when_air_is_clean(tmp_path):
     connection = seed(tmp_path, [("2026-11-30T23:00:00Z", 80)])
     try:
-        summary = alerts.run(connection, threshold=200, token="t", chat_id="1", session=FakeSession())
+        summary = alerts.run(connection, threshold=200, settings=SETTINGS)
     finally:
         connection.close()
 
@@ -372,8 +543,20 @@ def test_run_reports_no_alerts_when_air_is_clean(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# 6. CLI: dry-run, simulator, exit codes
+# 7. CLI: dry-run, simulator, exit codes
 # --------------------------------------------------------------------------
+def clean_env(monkeypatch):
+    for name in (
+        alerts.FROM_ENV,
+        alerts.TO_ENV,
+        alerts.PASSWORD_ENV,
+        alerts.HOST_ENV,
+        alerts.PORT_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(alerts, "load_dotenv", lambda: None)   # ignore any local .env
+
+
 def test_cli_dry_run_prints_and_exits_zero(polluted, tmp_path, capsys):
     code = alerts.main(["--db", str(tmp_path / "alerts.db"), "--dry-run"])
 
@@ -390,6 +573,7 @@ def test_cli_simulator_needs_no_database(tmp_path, capsys):
     assert code == 0
     assert "AQI 285" in output
     assert "Poor" in output
+    assert "Subject: [UrbanPulse] Delhi AQI 285 (Poor)" in output
     assert "database untouched" in output
     assert not (tmp_path / "does_not_exist.db").exists(), "the simulator must not create files"
 
@@ -413,25 +597,28 @@ def test_cli_returns_zero_when_threshold_is_not_crossed(tmp_path, capsys):
     assert "No cities above" in capsys.readouterr().out
 
 
-def test_cli_requires_credentials_only_when_asked(polluted, tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv(alerts.TOKEN_ENV, raising=False)
-    monkeypatch.delenv(alerts.CHAT_ENV, raising=False)
-    monkeypatch.setattr(alerts, "load_dotenv", lambda: None)   # ignore any local .env
+def test_cli_relaxed_mode_stays_green_without_credentials(polluted, tmp_path, capsys, monkeypatch):
+    clean_env(monkeypatch)
 
-    relaxed = alerts.main(["--db", str(tmp_path / "alerts.db"), "--dry-run"])
-    strict = alerts.main(
+    code = alerts.main(["--db", str(tmp_path / "alerts.db")])
+
+    assert code == 0
+    assert "not configured" in capsys.readouterr().out
+
+
+def test_cli_dry_run_never_needs_credentials(polluted, tmp_path, capsys, monkeypatch):
+    clean_env(monkeypatch)
+
+    code = alerts.main(
         ["--db", str(tmp_path / "alerts.db"), "--dry-run", "--require-credentials"]
     )
 
+    assert code == 0, "--dry-run never sends, so credentials are irrelevant"
     capsys.readouterr()
-    assert relaxed == 0
-    assert strict == 0, "--dry-run never sends, so credentials are irrelevant"
 
 
 def test_cli_strict_mode_exits_two_without_credentials(polluted, tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv(alerts.TOKEN_ENV, raising=False)
-    monkeypatch.delenv(alerts.CHAT_ENV, raising=False)
-    monkeypatch.setattr(alerts, "load_dotenv", lambda: None)
+    clean_env(monkeypatch)
 
     code = alerts.main(["--db", str(tmp_path / "alerts.db"), "--require-credentials"])
 
@@ -440,7 +627,7 @@ def test_cli_strict_mode_exits_two_without_credentials(polluted, tmp_path, capsy
 
 
 # --------------------------------------------------------------------------
-# 7. Database helpers
+# 8. Database helpers
 # --------------------------------------------------------------------------
 def test_alert_table_exists_after_init(tmp_path):
     connection = db.connect(tmp_path / "empty.db")
@@ -465,7 +652,7 @@ def test_record_alert_returns_an_id(polluted):
 
 
 # --------------------------------------------------------------------------
-# 8. The workflow itself (a typo here silently stops all automation)
+# 9. The workflow itself (a typo here silently stops all automation)
 # --------------------------------------------------------------------------
 def test_workflow_exists():
     assert WORKFLOW.is_file(), "the GitHub Action is the whole point of Phase 4"
@@ -488,14 +675,18 @@ def test_workflow_runs_every_pipeline_stage():
         assert command in text, f"workflow is missing: {command}"
 
 
-def test_workflow_reads_telegram_secrets():
+def test_workflow_reads_the_email_secrets():
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert "secrets.TELEGRAM_BOT_TOKEN" in text
-    assert "secrets.TELEGRAM_CHAT_ID" in text
+    assert "secrets.ALERT_EMAIL_FROM" in text
+    assert "secrets.ALERT_EMAIL_TO" in text
+    assert "secrets.ALERT_EMAIL_PASSWORD" in text
+    assert "secrets.TELEGRAM" not in text, "the Telegram channel was replaced by email"
     assert "--simulate-aqi" in text, "unconfigured forks must rehearse instead of failing"
 
 
-def test_env_example_has_both_keys():
+def test_env_example_documents_the_email_keys():
     text = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
-    assert "TELEGRAM_BOT_TOKEN=" in text
-    assert "TELEGRAM_CHAT_ID=" in text
+    assert "ALERT_EMAIL_FROM=" in text
+    assert "ALERT_EMAIL_TO=" in text
+    assert "ALERT_EMAIL_PASSWORD=" in text
+    assert "TELEGRAM" not in text

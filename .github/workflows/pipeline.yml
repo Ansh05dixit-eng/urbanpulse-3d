@@ -23,8 +23,12 @@ jobs:
     env:
       # Repository secrets. Empty strings when you have not added them yet, which
       # makes the alert step fall back to the offline simulator below.
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      # Sending uses Python's built-in smtplib - no extra service, no extra cost.
+      ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
+      ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+      ALERT_EMAIL_PASSWORD: ${{ secrets.ALERT_EMAIL_PASSWORD }}
+      ALERT_SMTP_HOST: ${{ secrets.ALERT_SMTP_HOST }}
+      ALERT_SMTP_PORT: ${{ secrets.ALERT_SMTP_PORT }}
 
     steps:
       - name: Check out the repository
@@ -63,13 +67,13 @@ jobs:
       - name: Retrain the PM2.5 models
         run: python -m src.train
 
-      # With secrets configured this sends real Telegram alerts (respecting the
-      # 6-hour cooldown). Without them it rehearses the message offline, so a
-      # brand-new fork still shows a green run instead of a confusing red X.
+      # With secrets configured this emails real alerts (respecting the 6-hour
+      # cooldown). Without them it rehearses the message offline, so a brand-new
+      # fork still shows a green run instead of a confusing red X.
       - name: Check the AQI alert threshold
         run: |
-          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
-            echo "::notice::Telegram secrets are not set - running the offline simulator."
+          if [ -z "$ALERT_EMAIL_PASSWORD" ]; then
+            echo "::notice::Email secrets are not set - running the offline simulator."
             python -m src.alerts --simulate-aqi 285 --simulate-city Delhi
           else
             python -m src.alerts

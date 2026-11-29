@@ -1,11 +1,11 @@
 # UrbanPulse 2.0 (3D)
 
-Live Indian city air-quality (AQI) forecaster, health-alert bot and interactive
+Live Indian city air-quality (AQI) forecaster, email alerting and interactive
 3D WebGL dashboard. 100% Python, 100% free stack.
 
-> **Status: Phase 4 complete — ingestion, SQLite, the forecaster and 6-hourly
-> automation with Telegram alerts.** Later phases add the 3D dashboard and
-> deployment. This README becomes the recruiter-ready version in Phase 7
+> **Status: Phase 5 complete — ingestion, SQLite, the forecaster, 6-hourly
+> automation with email alerts and the 3D Streamlit dashboard.** Next: deploy
+> to Streamlit Community Cloud, then turn this into the recruiter-ready README
 > (architecture diagram, measured metrics, 3D screenshots).
 
 ## Planned stack (all free / open-source)
@@ -16,7 +16,7 @@ Live Indian city air-quality (AQI) forecaster, health-alert bot and interactive
 | Storage | SQLite (`data/urbanpulse.db`) |
 | ML | scikit-learn — Linear Regression vs Random Forest |
 | 3D dashboard | Streamlit + PyDeck (WebGL) + Plotly 3D |
-| Automation | GitHub Actions (cron) + Telegram Bot API |
+| Automation | GitHub Actions (cron) + email alerts over SMTP (Python stdlib) |
 | Hosting | Streamlit Community Cloud |
 
 ## Project layout
@@ -33,17 +33,20 @@ urbanpulse-3d/
 │   ├── db.py            # SQLite schema + queries       [done]
 │   ├── features.py      # lag + weather features        [done]
 │   ├── train.py         # train / evaluate / save       [done]
-│   └── alerts.py        # Telegram alerts + simulator   [done]
+│   ├── alerts.py        # email alerts (SMTP) + simulator [done]
+│   └── forecast.py      # recursive 24h forecast        [done]
 ├── tests/
 │   ├── conftest.py      # puts the project root on sys.path
 │   ├── test_ingest.py   # 27 offline tests + 1 opt-in live test
 │   ├── test_db.py       # 33 tests: schema, dedupe, analytics
 │   ├── test_features.py # 24 tests: lags, leakage guards, time split
 │   ├── test_train.py    # 22 tests: metrics maths, training, artifacts
-│   └── test_alerts.py   # 40 tests: threshold, cooldown, Telegram, workflow
+│   ├── test_alerts.py   # 55 tests: threshold, cooldown, email, workflow
+│   └── test_forecast.py # 13 tests: rebuilt features, recursion, clipping
 ├── .github/workflows/pipeline.yml   # 6-hourly ingest -> load -> train -> alert
 ├── .env.example         # which secrets to create (never commit .env)
-├── app.py               # Streamlit 3D dashboard       (Phase 5)
+├── .streamlit/          # committed dark theme for the dashboard
+├── app.py               # Streamlit 3D dashboard        [done]
 └── requirements.txt
 ```
 
@@ -218,7 +221,7 @@ it recursively, and error compounds with distance.
 - Model selection uses RMSE on a single small test window; a rolling-origin
 backtest is the correct next step once months of data exist.
 
-## Phase 4 — 6-hourly automation + Telegram alerts (done)
+## Phase 4 — 6-hourly automation + email alerts (done)
 
 ### What runs automatically
 
@@ -228,7 +231,7 @@ manual dispatch, in this order:
 1. `python -m src.ingest` — fetch the last 7 days for six cities
 2. `python -m src.db` — load into SQLite (`INSERT OR IGNORE`, so overlap is free)
 3. `python -m src.train` — retrain both models, rewrite `models/metrics.json`
-4. `python -m src.alerts` — Telegram message if any city is above AQI 200
+4. `python -m src.alerts` — email if any city is above AQI 200
 5. Upload `data/urbanpulse.db` + `metrics.json` as a workflow artifact
 
 **Runners are ephemeral**, so the database and models are restored from the
@@ -272,13 +275,31 @@ Dry runs never write to `alerts_sent` — testing can never create a false
 cooldown. Verified: after a dry run, simulator and credentials-free run, the
 `alerts_sent` table still had **0 rows**.
 
-### Setting up your bot (5 minutes, free)
+### Setting up email alerts (5 minutes, free)
 
-1. Telegram → **@BotFather** → `/newbot` → copy the token.
-2. Telegram → **@userinfobot** → copy your numeric `Id`.
-3. Locally: copy `.env.example` to `.env`, fill both values (`.env` is git-ignored).
+Alerts are sent over SMTP with Python's built-in `smtplib`, so there is no
+mail service to sign up for and no extra library in `requirements.txt`.
+
+1. Google Account → **Security** → turn on **2-Step Verification**.
+2. Google Account → **Security** → **App passwords** → create one named
+   `UrbanPulse`; Google shows 16 characters like `abcd efgh ijkl mnop`.
+3. Locally: copy `.env.example` to `.env` and set (remove the spaces from the
+   app password — Gmail prints it in four groups):
+
+   ```
+   ALERT_EMAIL_FROM=you@gmail.com
+   ALERT_EMAIL_TO=you@gmail.com
+   ALERT_EMAIL_PASSWORD=abcdefghijklmnop
+   ```
+
 4. For CI: GitHub → **Settings → Secrets and variables → Actions → New
-   repository secret**, add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+   repository secret**, add the same three names. Only add
+   `ALERT_SMTP_HOST` / `ALERT_SMTP_PORT` if you are **not** on Gmail port 465
+   (Outlook and most others use 587, which switches the code to STARTTLS).
+
+Never use your normal account password: an app password can be revoked on its
+own and does not expose your Google account. `.env` is git-ignored, and the
+password is never read by the dashboard.
 
 Until the secrets exist, the workflow falls back to `--simulate-aqi 285`, so a
 fresh clone gets a **green** run with a visible sample alert instead of a
