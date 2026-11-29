@@ -3,10 +3,10 @@
 Live Indian city air-quality (AQI) forecaster, health-alert bot and interactive
 3D WebGL dashboard. 100% Python, 100% free stack.
 
-> **Status: Phase 2 complete — environment, live ingestion and SQLite.**
-> Later phases add the ML forecaster, Telegram alerts, the 3D dashboard and
-> deployment. This README becomes the recruiter-ready version in Phase 7
-> (architecture diagram, measured metrics, 3D screenshots).
+> **Status: Phase 3 complete — ingestion, SQLite and the PM2.5 forecaster.**
+> Later phases add Telegram alerts, the 3D dashboard and deployment. This
+> README becomes the recruiter-ready version in Phase 7 (architecture diagram,
+> measured metrics, 3D screenshots).
 
 ## Planned stack (all free / open-source)
 
@@ -31,13 +31,15 @@ urbanpulse-3d/
 │   ├── config.py        # paths, 6 cities, AQI bands    [done]
 │   ├── ingest.py        # Open-Meteo downloader         [done]
 │   ├── db.py            # SQLite schema + queries       [done]
-│   ├── features.py      # lag + weather features        (Phase 3)
-│   ├── model.py         # train / evaluate / save       (Phase 3)
+│   ├── features.py      # lag + weather features        [done]
+│   ├── train.py         # train / evaluate / save       [done]
 │   └── alerts.py        # Telegram alerts               (Phase 4)
 ├── tests/
 │   ├── conftest.py      # puts the project root on sys.path
 │   ├── test_ingest.py   # 27 offline tests + 1 opt-in live test
-│   └── test_db.py       # 33 tests: schema, dedupe, analytics
+│   ├── test_db.py       # 33 tests: schema, dedupe, analytics
+│   ├── test_features.py # 24 tests: lags, leakage guards, time split
+│   └── test_train.py    # 22 tests: metrics maths, training, artifacts
 ├── app.py               # Streamlit 3D dashboard       (Phase 5)
 └── requirements.txt
 ```
@@ -143,6 +145,75 @@ Real results from the 1,296-row load:
 - **Mumbai: 21.8%**; Pune, Hyderabad, Bengaluru, Chennai: 0%
 - Delhi PM2.5 by wind band: **157.0** (0-2 km/h) → **140.1** (2-5) → **97.5** (5-10)
 - Delhi worst hours: **02:00-03:00 and 17:00-18:00** (~166 ug/m3), best **10:00** (61.4)
+
+## Phase 3 — PM2.5 forecaster (done)
+
+```bash
+python -m src.train                     # train all six cities -> models/
+python -m src.train --cities Delhi      # one city
+python -m pytest                        # 107 tests
+```
+
+### The two rules that make the score honest
+
+1. **No leakage.** For the row at hour `t`, every feature uses data from `t` or
+   earlier (lags `shift(+n)`, rolling windows ending *at* `t`, weather at `t`).
+   The target is `pm2_5.shift(-1)` — the **future** value.
+2. **No shuffling.** The last 20% of the timeline is never seen during
+   training. Delhi: trained on `2026-11-23 00:00 → 11-29 08:00` (153 rows),
+   tested on `2026-11-29 09:00 → 11-30 22:00` (38 rows).
+
+### 18 features
+
+| Group | Columns |
+|---|---|
+| Lags | `pm2_5_lag_1, _2, _3, _6, _12, _24` |
+| Rolling trend | `pm2_5_roll_3, _6, _24` (window ends at the current hour) |
+| Momentum | `pm2_5_diff_1, _3` |
+| Weather at forecast time | `temperature_2m, relative_humidity_2m, wind_speed_10m, precipitation, surface_pressure` |
+| Cyclical hour of the target | `hour_sin, hour_cos` |
+
+### Measured results (real 1,296-row database, 1-hour-ahead forecasts)
+
+| City | Best model | MAE | RMSE | Persistence MAE | Persistence RMSE | RMSE better |
+|---|---|---|---|---|---|---|
+| Chennai | Linear Regression | **0.58** | **0.86** | 1.83 | 2.38 | 64.1% |
+| Pune | Linear Regression | **1.86** | **2.13** | 2.67 | 3.11 | 31.6% |
+| Bengaluru | Random Forest | **2.72** | **3.26** | 2.82 | 3.95 | 17.5% |
+| Hyderabad | Linear Regression | **2.50** | **4.70** | 5.44 | 8.10 | 42.0% |
+| Mumbai | Linear Regression | **3.59** | **4.73** | 6.53 | 9.22 | 48.7% |
+| Delhi | Linear Regression | **7.72** | **9.89** | 30.11 | 37.81 | 73.8% |
+
+Delhi detail: Linear Regression R² **0.967** vs Random Forest R² 0.915
+(MAE 7.72 vs 13.31). Bengaluru was the one city where the forest won
+(RMSE 3.26 vs 3.98, R² 0.549 vs 0.328).
+
+### Why Linear Regression wins on most cities here
+
+That is a real finding, not a bug, and it is worth saying out loud in an
+interview:
+
+- With only **7 days** of history the forest has ~150 training rows — far too
+  few to learn the smooth response surface it is designed for.
+- A random forest **cannot extrapolate**: it predicts inside the range of
+  targets it has seen. During a Delhi spike above 245 it can only repeat the
+  highest value in its leaves, while the linear model keeps climbing.
+- Pollution reacts near-linearly to the wind and to the last hour's value, so
+  the simple model already captures most of the signal.
+
+As history grows (the GitHub Action adds data every 6 hours), the forest's
+advantage should widen — which is exactly what `metrics.json` lets you watch
+over time instead of guessing.
+
+### Limitations (stated honestly, not hidden)
+
+- The test window is **38 rows (~1.5 days)**. A week of data is enough to build
+the pipeline, not enough for a confident seasonal model.
+- This is a **1-hour-ahead** forecaster. The dashboard's 24-hour chart will use
+it recursively, and error compounds with distance.
+- No holiday/Diwali/stubble-burning calendar features yet.
+- Model selection uses RMSE on a single small test window; a rolling-origin
+backtest is the correct next step once months of data exist.
 
 ## Data source
 
