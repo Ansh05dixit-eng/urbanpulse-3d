@@ -104,12 +104,12 @@ def seed(tmp_path, rows, city="Delhi"):
 @pytest.fixture()
 def polluted(tmp_path):
     """Delhi latest hour is AQI 250, Mumbai latest hour is AQI 120."""
-    connection = seed(tmp_path, [("2026-11-30T22:00:00Z", 90), ("2026-11-30T23:00:00Z", 250)])
+    connection = seed(tmp_path, [("2026-11-20T22:00:00Z", 90), ("2026-11-20T23:00:00Z", 250)])
     mumbai = pd.DataFrame(
         [
             {
                 "city": "Mumbai",
-                "time": "2026-11-30T23:00:00Z",
+                "time": "2026-11-20T23:00:00Z",
                 "pm2_5": 60.0,
                 "us_aqi": 120.0,
                 "pm10": 0.0,
@@ -144,7 +144,7 @@ def test_only_cities_above_the_threshold_become_candidates(polluted):
 
 def test_candidate_uses_the_latest_reading_not_the_average(polluted):
     candidate = alerts.candidates_from_db(polluted, threshold=200)[0]
-    assert candidate.observed_at == "2026-11-30T23:00:00Z"
+    assert candidate.observed_at == "2026-11-20T23:00:00Z"
 
 
 def test_candidate_carries_the_cpcb_band(polluted):
@@ -167,7 +167,7 @@ def test_band_boundaries_follow_the_cpcb_table():
 # 2. Message formatting (plain text + HTML)
 # --------------------------------------------------------------------------
 def test_message_contains_city_aqi_band_and_pm25():
-    candidate = alerts.candidate_from_reading("Delhi", "2026-11-30T23:00:00Z", 250, 156.5)
+    candidate = alerts.candidate_from_reading("Delhi", "2026-11-20T23:00:00Z", 250, 156.5)
     text = alerts.build_alert_text([candidate], threshold=200, total_cities=6)
 
     assert "URBANPULSE AIR QUALITY ALERT" in text
@@ -176,23 +176,23 @@ def test_message_contains_city_aqi_band_and_pm25():
     assert "Poor" in text
     assert "156.5" in text
     assert "ug/m3" in text
-    assert "2026-11-30T23:00:00Z" in text
+    assert "2026-11-20T23:00:00Z" in text
     assert "1 of 6 tracked cities" in text
 
 
 def test_message_is_pure_ascii():
     """Windows consoles are cp1252; a stray micro sign crashes the CLI."""
-    candidate = alerts.candidate_from_reading("Delhi", "2026-11-30T23:00:00Z", 250, 156.5)
+    candidate = alerts.candidate_from_reading("Delhi", "2026-11-20T23:00:00Z", 250, 156.5)
     assert alerts.build_alert_text([candidate]).isascii()
 
 
 def test_message_is_ascii_even_with_the_email_subject():
-    candidate = alerts.candidate_from_reading("Bengaluru", "2026-11-30T23:00:00Z", 310, 210.0)
+    candidate = alerts.candidate_from_reading("Bengaluru", "2026-11-20T23:00:00Z", 310, 210.0)
     assert alerts.build_subject([candidate]).isascii()
 
 
 def test_message_handles_missing_pm25():
-    candidate = alerts.candidate_from_reading("Delhi", "2026-11-30T23:00:00Z", 250, None)
+    candidate = alerts.candidate_from_reading("Delhi", "2026-11-20T23:00:00Z", 250, None)
     assert "n/a" in alerts.build_alert_text([candidate])
 
 
@@ -231,7 +231,7 @@ def test_subject_counts_the_cities_for_multiple_alerts():
 
 
 def test_html_body_is_a_styled_table_with_the_band_colour():
-    candidate = alerts.candidate_from_reading("Delhi", "2026-11-30T23:00:00Z", 250, 156.5)
+    candidate = alerts.candidate_from_reading("Delhi", "2026-11-20T23:00:00Z", 250, 156.5)
     body = alerts.build_alert_html([candidate], threshold=200, total_cities=6)
 
     assert "<table" in body
@@ -281,13 +281,13 @@ def test_alert_allowed_again_after_the_cooldown(polluted):
     db.record_alert(
         polluted,
         city="Delhi",
-        observed_at="2026-11-30T17:00:00Z",
+        observed_at="2026-11-20T17:00:00Z",
         aqi=210,
         pm2_5=100.0,
         status="sent",
-        sent_at="2026-11-30T17:00:00Z",
+        sent_at="2026-11-20T17:00:00Z",
     )
-    now = datetime(2026, 11, 30, 23, 30, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 23, 30, tzinfo=timezone.utc)
 
     to_send, suppressed = alerts.select_alerts(
         polluted, threshold=200, cooldown_hours=6, now=now
@@ -299,7 +299,7 @@ def test_alert_allowed_again_after_the_cooldown(polluted):
 
 def test_failed_delivery_does_not_create_a_cooldown(polluted):
     db.record_alert(
-        polluted, city="Delhi", observed_at="2026-11-30T23:00:00Z",
+        polluted, city="Delhi", observed_at="2026-11-20T23:00:00Z",
         aqi=250, pm2_5=156.5, status="failed", note="network down",
     )
 
@@ -532,7 +532,7 @@ def test_run_records_a_failed_delivery(polluted):
 
 
 def test_run_reports_no_alerts_when_air_is_clean(tmp_path):
-    connection = seed(tmp_path, [("2026-11-30T23:00:00Z", 80)])
+    connection = seed(tmp_path, [("2026-11-20T23:00:00Z", 80)])
     try:
         summary = alerts.run(connection, threshold=200, settings=SETTINGS)
     finally:
@@ -588,7 +588,7 @@ def test_cli_simulator_can_use_another_city(capsys):
 
 
 def test_cli_returns_zero_when_threshold_is_not_crossed(tmp_path, capsys):
-    connection = seed(tmp_path, [("2026-11-30T23:00:00Z", 50)])
+    connection = seed(tmp_path, [("2026-11-20T23:00:00Z", 50)])
     connection.close()
 
     code = alerts.main(["--db", str(tmp_path / "alerts.db"), "--dry-run"])
@@ -645,7 +645,7 @@ def test_alert_table_exists_after_init(tmp_path):
 
 def test_record_alert_returns_an_id(polluted):
     alert_id = db.record_alert(
-        polluted, city="Delhi", observed_at="2026-11-30T23:00:00Z",
+        polluted, city="Delhi", observed_at="2026-11-20T23:00:00Z",
         aqi=250, pm2_5=156.5, status="sent",
     )
     assert alert_id >= 1

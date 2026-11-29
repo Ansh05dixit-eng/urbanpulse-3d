@@ -162,6 +162,42 @@ def test_ensure_database_explains_a_missing_seed(tmp_path):
         bootstrap.ensure_database(db_path=tmp_path / "hosted.db")
 
 
+def test_ensure_database_heals_a_legacy_future_row(tmp_path):
+    """A container that survived the ingestion fix must still self-heal.
+
+    The populated-database path returns early without loading a CSV, so without
+    an explicit prune an old database would keep its forecast hours forever.
+    """
+    database = tmp_path / "hosted.db"
+    make_db(database, hours=40)
+    seed = seed_file(tmp_path)
+
+    connection = db.connect(database)
+    try:
+        ids = db.upsert_cities(connection)
+        with connection:
+            connection.execute(
+                "INSERT INTO readings (city_id, observed_at, pm2_5) VALUES (?, ?, ?)",
+                (ids[CITY], "2099-01-01T00:00:00Z", 999.0),
+            )
+    finally:
+        connection.close()
+
+    report = bootstrap.ensure_database(db_path=database, seed_csv=seed)
+
+    assert report["status"] == "existing"
+    assert report["pruned"] == 1
+    assert report["readings"] == 40
+
+    connection = db.connect(database)
+    try:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM readings WHERE observed_at > '2099-01-01T00:00:00Z'"
+        ).fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
 # --------------------------------------------------------------------------
 # 3. Training whatever is missing
 # --------------------------------------------------------------------------

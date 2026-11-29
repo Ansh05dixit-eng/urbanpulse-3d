@@ -15,6 +15,8 @@ Run:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pandas as pd
 import pytest
 
@@ -359,3 +361,90 @@ def test_queries_return_empty_frames_on_empty_db(connection, query_name):
 
 def test_count_rows_on_empty_db(connection):
     assert db.count_rows(connection) == {"cities": 0, "readings": 0, "ingest_runs": 0}
+
+
+# --------------------------------------------------------------------------
+# 6. Self-healing: databases written before forecast hours were dropped
+# --------------------------------------------------------------------------
+NOW = datetime(2026, 11, 22, 1, 30, tzinfo=timezone.utc)
+
+
+def insert_row(connection, stamp, city="Delhi", pm2_5=100.0):
+    """Write one reading directly, bypassing the CSV loader (a legacy row)."""
+    ids = db.upsert_cities(connection)
+    with connection:
+        connection.execute(
+            "INSERT INTO readings (city_id, observed_at, pm2_5) VALUES (?, ?, ?)",
+            (ids[city], stamp, pm2_5),
+        )
+
+
+def test_current_hour_iso_floors_the_clock():
+    moment = datetime(2026, 11, 29, 15, 42, tzinfo=timezone.utc)
+    assert db.current_hour_iso(moment) == "2026-11-29T15:00:00Z"
+
+
+def test_current_hour_iso_treats_naive_input_as_utc():
+    assert db.current_hour_iso(datetime(2026, 11, 29, 15, 42)) == "2026-11-29T15:00:00Z"
+
+
+def test_prune_removes_only_rows_after_the_current_hour(connection):
+    insert_row(connection, "2026-11-22T00:00:00Z")
+    insert_row(connection, "2026-11-22T01:00:00Z")
+    insert_row(connection, "2026-11-22T02:00:00Z")
+    insert_row(connection, "2026-11-22T08:00:00Z")
+
+    removed = db.prune_future_readings(connection, now=NOW)
+
+    assert removed == 2
+    stamps = [
+        row["observed_at"]
+        for row in connection.execute("SELECT observed_at FROM readings ORDER BY observed_at")
+    ]
+    assert stamps == ["2026-11-22T00:00:00Z", "2026-11-22T01:00:00Z"], (
+        "the current hour survives; only later hours are forecasts"
+    )
+
+
+def test_prune_is_idempotent(connection):
+    insert_row(connection, "2099-01-01T00:00:00Z")
+
+    assert db.prune_future_readings(connection, now=NOW) == 1
+    assert db.prune_future_readings(connection, now=NOW) == 0
+
+
+def test_loader_heals_rows_left_by_an_older_pipeline(connection, tmp_path):
+    """The cached Actions database case: future rows already in the file."""
+    insert_row(connection, "2099-01-01T00:00:00Z")
+    csv_path = write_csv(
+        tmp_path / "old.csv",
+        [{"city": "Delhi", "time": "2026-11-22T00:00:00Z", "pm2_5": 90.0}],
+    )
+
+    stats = db.load_csv(connection, csv_path)
+
+    assert stats["rows_pruned"] == 1
+    assert db.count_rows(connection)["readings"] == 1
+    assert connection.execute(
+        "SELECT COUNT(*) FROM readings WHERE observed_at = '2099-01-01T00:00:00Z'"
+    ).fetchone()[0] == 0
+
+
+def test_loader_prunes_future_rows_inside_the_csv(connection, tmp_path):
+    csv_path = write_csv(
+        tmp_path / "bad.csv",
+        [
+            {"city": "Delhi", "time": "2026-11-22T00:00:00Z", "pm2_5": 90.0},
+            {"city": "Delhi", "time": "2099-01-01T00:00:00Z", "pm2_5": 95.0},
+        ],
+    )
+
+    stats = db.load_csv(connection, csv_path)
+
+    assert stats["rows_pruned"] == 1
+    assert db.count_rows(connection)["readings"] == 1, "the forecast hour must not be stored"
+
+
+def test_loader_reports_zero_pruned_for_clean_data(loaded):
+    _, stats = loaded
+    assert stats["rows_pruned"] == 0

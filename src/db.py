@@ -289,11 +289,17 @@ def load_csv(
         )
         raise DatabaseError(f"loading {path.name} failed: {exc}") from exc
 
+    # Self-healing step: a database from an older pipeline (or the cached copy
+    # the GitHub Action restores) may still hold forecast hours. Drop them now,
+    # whether they came from the CSV just loaded or were already stored.
+    pruned = prune_future_readings(connection)
+
     stats = {
         "rows_read": int(len(frame)),
         "rows_inserted": int(inserted),
         "rows_ignored": int(len(rows) - inserted),
         "rows_rejected": int(rejected),
+        "rows_pruned": pruned,
         "unknown_cities": sorted(unknown_cities),
     }
 
@@ -310,12 +316,13 @@ def load_csv(
     )
 
     logger.info(
-        "%s: read %d, inserted %d, ignored %d, rejected %d",
+        "%s: read %d, inserted %d, ignored %d, rejected %d, pruned %d",
         path.name,
         stats["rows_read"],
         stats["rows_inserted"],
         stats["rows_ignored"],
         stats["rows_rejected"],
+        stats["rows_pruned"],
     )
     return stats
 
@@ -327,6 +334,43 @@ def utc_now_iso() -> str:
 
 # Kept as a private alias so existing calls read naturally.
 _now_iso = utc_now_iso
+
+
+def current_hour_iso(now=None) -> str:
+    """Canonical timestamp for the current hour: the observation cutoff.
+
+    Row timestamps are stored as ``YYYY-MM-DDTHH:MM:SSZ``, so a plain string
+    comparison against this value is also a chronological comparison.
+    """
+    moment = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz="UTC")
+    if moment.tzinfo is None:
+        moment = moment.tz_localize("UTC")
+    return moment.tz_convert("UTC").floor("h").strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def prune_future_readings(connection: sqlite3.Connection, *, now=None) -> int:
+    """Delete rows stamped after the current hour; return how many were removed.
+
+    WHY THIS EXISTS: the ingestion layer now drops Open-Meteo forecast hours,
+    but databases written *before* that fix still hold them - including the copy
+    the GitHub Action restores from its Actions cache, which is never rebuilt
+    from scratch. Running this on every load makes such a database heal itself
+    on the next pipeline run, so no manual migration, cache purge or SQL is
+    needed.
+
+    It lives in the loader (not only in ingestion) on purpose: every writer and
+    every cold start already calls ``load_csv`` or ``ensure_database``, so
+    there is exactly one place that can be missed - and it is this one.
+    """
+    cutoff = current_hour_iso(now)
+    with connection:
+        cursor = connection.execute(
+            "DELETE FROM readings WHERE observed_at > ?", (cutoff,)
+        )
+    removed = max(int(cursor.rowcount), 0)
+    if removed:
+        logger.info("pruned %d forecast row(s) stamped after %s", removed, cutoff)
+    return removed
 
 
 def _log_run(
@@ -727,6 +771,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"rows inserted     : {stats['rows_inserted']}")
         print(f"rows ignored      : {stats['rows_ignored']}  (duplicates - expected)")
         print(f"rows rejected     : {stats['rows_rejected']}")
+        print(f"rows pruned       : {stats['rows_pruned']}  (forecast hours after now)")
         if stats["unknown_cities"]:
             print(f"unknown cities    : {', '.join(stats['unknown_cities'])}")
         print(f"db now holds      : {counts['readings']} readings for {counts['cities']} cities")

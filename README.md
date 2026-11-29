@@ -144,6 +144,25 @@ inflates the table. Measured on the real data:
 | 1 (empty DB) | 1,104 | 1,104 | 0 | 1,104 |
 | 2 (same CSV) | 1,104 | **0** | 1,104 | 1,104 |
 
+### Self-healing databases
+
+Ingestion drops forecast hours, but a database written **before** that fix — or
+the copy the GitHub Action restores from its Actions cache — still contains
+them. So the loader prunes on every run: `db.prune_future_readings()` deletes
+rows stamped after the current hour, and `load_csv()` reports the count as
+`rows_pruned`. Nothing is left to fix by hand, and no cache purge is required.
+
+Verified on a copy of the pre-fix database (1,296 rows, latest
+`2026-11-30T23:00:00Z`, 192 forecast hours stored) — one `python -m src.db`
+run:
+
+| | Before | After |
+|---|---|---|
+| readings | 1,296 | **1,104** |
+| latest row | `2026-11-30T23:00:00Z` (future) | `2026-11-29T15:00:00Z` (observed) |
+| rows after the current hour | 192 | **0** |
+| Delhi alert candidate | AQI 228 from a forecast hour | AQI 225 from the observed hour |
+
 ### Analytical queries (dashboard inputs)
 
 | Function | Question it answers |
@@ -249,6 +268,12 @@ manual dispatch, in this order:
 Actions cache (`urbanpulse-state-*`) instead of being committed to Git. If the
 cache is ever evicted, the next run simply starts empty and the 7-day ingestion
 window refills the database by itself — recovery needs no manual step.
+
+The cached copy is **self-healing** too. Step 2 of every run loads the CSV
+through `db.load_csv()`, which prunes rows stamped after the current hour, so a
+database cached before the forecast-hour fix is cleaned on the very next run —
+scheduled or manual. There is no cache key to bump and no file to delete; to
+heal it right away, run the workflow once from the Actions tab.
 
 ### Try it locally, without spamming anyone
 

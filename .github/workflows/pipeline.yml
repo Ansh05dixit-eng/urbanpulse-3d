@@ -48,6 +48,10 @@ jobs:
       # the Actions cache instead of being committed, so the repo stays small.
       # If the cache is evicted the pipeline simply starts from an empty database
       # and the 7-day ingestion window refills it automatically.
+      #
+      # A cached database from before forecast hours were dropped is healed by the
+      # next step: `python -m src.db` prunes every row stamped after the current
+      # hour. No cache purge or key bump is needed.
       - name: Restore the previous database and models
         uses: actions/cache/restore@v4
         with:

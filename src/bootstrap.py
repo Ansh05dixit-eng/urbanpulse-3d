@@ -142,7 +142,16 @@ def ensure_database(
         db.init_db(connection)
         existing = int(db.count_rows(connection)["readings"])
         if existing and not force:
-            return {"status": "existing", "db_path": str(target), "readings": existing}
+            # A persisted container (or an old local file) may still carry rows
+            # from before ingestion dropped forecast hours. Heal it here too,
+            # not just in the loader, because this path never loads a CSV.
+            pruned = db.prune_future_readings(connection)
+            return {
+                "status": "existing",
+                "db_path": str(target),
+                "readings": int(db.count_rows(connection)["readings"]),
+                "pruned": pruned,
+            }
 
         if not seed.is_file():
             raise BootstrapError(
@@ -152,6 +161,7 @@ def ensure_database(
             )
 
         stats = db.load_csv(connection, seed, source_label=seed.name)
+        pruned = int(stats.get("rows_pruned", 0))
         total = int(db.count_rows(connection)["readings"])
     finally:
         connection.close()
@@ -163,6 +173,7 @@ def ensure_database(
         "readings": total,
         "inserted": int(stats["rows_inserted"]),
         "seed_rows": int(stats["rows_read"]),
+        "pruned": pruned,
         "seed_path": str(seed),
     }
 
@@ -318,6 +329,8 @@ def _print_report(report: Mapping) -> None:
     print(f"status           : {database['status']}")
     print(f"file             : {database['db_path']}")
     print(f"readings in db   : {database['readings']}")
+    if database.get("pruned"):
+        print(f"forecast rows pruned: {database['pruned']}")
     if database["status"] == "seeded":
         print(f"seed rows read   : {database['seed_rows']}")
         print(f"rows inserted    : {database['inserted']}")
