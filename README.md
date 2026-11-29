@@ -39,9 +39,9 @@ urbanpulse-3d/
 │   └── bootstrap.py     # cold-start seed + training    [done]
 ├── tests/
 │   ├── conftest.py      # puts the project root on sys.path
-│   ├── test_ingest.py   # 27 offline tests + 1 opt-in live test
+│   ├── test_ingest.py   # 33 offline tests + 1 opt-in live test
 │   ├── test_db.py       # 33 tests: schema, dedupe, analytics
-│   ├── test_features.py # 24 tests: lags, leakage guards, time split
+│   ├── test_features.py # 25 tests: lags, leakage guards, time split
 │   ├── test_train.py    # 22 tests: metrics maths, training, artifacts
 │   ├── test_alerts.py   # 55 tests: threshold, cooldown, email, workflow
 │   ├── test_forecast.py # 13 tests: rebuilt features, recursion, clipping
@@ -75,24 +75,27 @@ python scripts/verify_setup.py
 source .venv/Scripts/activate
 python -m src.ingest                        # all six cities
 python -m src.ingest --cities Delhi Pune    # a subset
-python -m pytest                            # 27 offline tests (~2s)
+python -m pytest                            # 33 offline tests (~2s)
 URBANPULSE_LIVE=1 python -m pytest -m live  # 1 test against the real API
 ```
 
 Each run writes `data/raw_air_quality.csv` (git-ignored): one row per
 city-hour with 12 measurements (7 pollutants/AQI + 5 weather variables).
 
-The last real run produced **1,296 rows, 6/6 cities, 0 missing values**,
-covering 2026-11-22 → 2026-11-30 (UTC):
+The last real run produced **1,104 rows, 6/6 cities, 0 missing values**,
+covering 2026-11-22 00:00 → 2026-11-29 15:00 UTC. Only **observations** are
+kept: the API also returns forecast hours, and `ingest.drop_future_rows()` cuts
+the payload at the current hour, so a prediction can never be shown or alerted
+on as if it had been measured.
 
 | city | mean PM2.5 (ug/m3) | mean US AQI | mean humidity (%) | mean wind (km/h) |
 |---|---|---|---|---|
-| Delhi | 130.2 | 208.7 | 66.8 | 3.9 |
-| Mumbai | 65.2 | 171.2 | 53.0 | 6.9 |
-| Pune | 44.3 | 123.2 | 49.6 | 4.8 |
-| Hyderabad | 30.4 | 92.6 | 63.5 | 6.6 |
-| Bengaluru | 20.3 | 74.0 | 71.4 | 9.9 |
-| Chennai | 19.0 | 70.5 | 79.1 | 9.8 |
+| Delhi | 123.7 | 204.3 | 64.8 | 4.1 |
+| Mumbai | 64.8 | 171.8 | 50.4 | 7.3 |
+| Pune | 45.1 | 125.2 | 49.5 | 4.9 |
+| Hyderabad | 28.8 | 90.5 | 64.8 | 6.9 |
+| Bengaluru | 18.7 | 71.4 | 72.0 | 9.9 |
+| Chennai | 17.9 | 66.2 | 79.5 | 9.4 |
 
 ### Reliability built into the ingestion layer
 
@@ -106,6 +109,11 @@ covering 2026-11-22 → 2026-11-30 (UTC):
   longer holes stay missing and rows without PM2.5 are dropped.
 - **Failure isolation** — if one city's API call dies, the other five still
   return data and the CLI exits non-zero so CI turns red.
+- **Forecast hours are discarded** — `past_days` + `forecast_days` return
+  observations *and* predictions on purpose (that is how one endpoint serves
+  both products). Everything stamped after the current hour is dropped, so
+  "latest" always means measured. The last run dropped 8 forecast hours per
+  city and kept 184 observed hours.
 
 ## Phase 2 — SQLite storage (done)
 
@@ -133,8 +141,8 @@ inflates the table. Measured on the real data:
 
 | Run | rows read | inserted | ignored | readings in DB |
 |---|---|---|---|---|
-| 1 (empty DB) | 1,296 | 1,296 | 0 | 1,296 |
-| 2 (same CSV) | 1,296 | **0** | 1,296 | 1,296 |
+| 1 (empty DB) | 1,104 | 1,104 | 0 | 1,104 |
+| 2 (same CSV) | 1,104 | **0** | 1,104 | 1,104 |
 
 ### Analytical queries (dashboard inputs)
 
@@ -148,19 +156,19 @@ inflates the table. Measured on the real data:
 | `get_wind_vs_pm25()` | Does wind clean the air? (3D weather axis) |
 | `get_alert_candidates()` | Which cities cross the alert threshold? (Phase 4) |
 
-Real results from the 1,296-row load:
+Real results from the 1,104-row load:
 
-- **Delhi: 55.1%** of hours above AQI 200 (mean PM2.5 130.2, max 245.9)
-- **Mumbai: 21.8%**; Pune, Hyderabad, Bengaluru, Chennai: 0%
-- Delhi PM2.5 by wind band: **157.0** (0-2 km/h) → **140.1** (2-5) → **97.5** (5-10)
-- Delhi worst hours: **02:00-03:00 and 17:00-18:00** (~166 ug/m3), best **10:00** (61.4)
+- **Delhi: 47.3%** of hours above AQI 200 (mean PM2.5 123.7, max 245.9)
+- **Mumbai: 20.7%**; Pune, Hyderabad, Bengaluru, Chennai: 0%
+- Delhi PM2.5 by wind band: **156.7** (0-2 km/h) → **132.0** (2-5) → **97.5** (5-10)
+- Delhi worst hours: **02:00-03:00** (~164 ug/m3) and **15:00** (151.6), best **10:00** (61.2)
 
 ## Phase 3 — PM2.5 forecaster (done)
 
 ```bash
 python -m src.train                     # train all six cities -> models/
 python -m src.train --cities Delhi      # one city
-python -m pytest                        # 107 tests
+python -m pytest                        # 196 tests, 1 skipped
 ```
 
 ### The two rules that make the score honest
@@ -169,8 +177,8 @@ python -m pytest                        # 107 tests
    earlier (lags `shift(+n)`, rolling windows ending *at* `t`, weather at `t`).
    The target is `pm2_5.shift(-1)` — the **future** value.
 2. **No shuffling.** The last 20% of the timeline is never seen during
-   training. Delhi: trained on `2026-11-23 00:00 → 11-29 08:00` (153 rows),
-   tested on `2026-11-29 09:00 → 11-30 22:00` (38 rows).
+   training. Delhi: trained on `2026-11-23 00:00 → 11-28 06:00` (127 rows),
+   tested on `2026-11-28 07:00 → 11-29 14:00` (32 rows).
 
 ### 18 features
 
@@ -182,27 +190,27 @@ python -m pytest                        # 107 tests
 | Weather at forecast time | `temperature_2m, relative_humidity_2m, wind_speed_10m, precipitation, surface_pressure` |
 | Cyclical hour of the target | `hour_sin, hour_cos` |
 
-### Measured results (real 1,296-row database, 1-hour-ahead forecasts)
+### Measured results (real 1,104-row database, 1-hour-ahead forecasts)
 
 | City | Best model | MAE | RMSE | Persistence MAE | Persistence RMSE | RMSE better |
 |---|---|---|---|---|---|---|
-| Chennai | Linear Regression | **0.58** | **0.86** | 1.83 | 2.38 | 64.1% |
-| Pune | Linear Regression | **1.86** | **2.13** | 2.67 | 3.11 | 31.6% |
-| Bengaluru | Random Forest | **2.72** | **3.26** | 2.82 | 3.95 | 17.5% |
-| Hyderabad | Linear Regression | **2.50** | **4.70** | 5.44 | 8.10 | 42.0% |
-| Mumbai | Linear Regression | **3.59** | **4.73** | 6.53 | 9.22 | 48.7% |
-| Delhi | Linear Regression | **7.72** | **9.89** | 30.11 | 37.81 | 73.8% |
+| Chennai | Linear Regression | **2.51** | **3.62** | 2.98 | 4.66 | 22.2% |
+| Pune | Linear Regression | **2.01** | **2.34** | 3.53 | 4.85 | 51.8% |
+| Bengaluru | Linear Regression | **1.59** | **2.79** | 4.20 | 6.22 | 55.1% |
+| Hyderabad | Random Forest | **2.34** | **2.85** | 2.58 | 3.35 | 15.1% |
+| Mumbai | Linear Regression | **3.92** | **6.97** | 5.66 | 9.26 | 24.7% |
+| Delhi | Linear Regression | **5.56** | **7.00** | 26.75 | 34.52 | 79.7% |
 
-Delhi detail: Linear Regression R² **0.967** vs Random Forest R² 0.915
-(MAE 7.72 vs 13.31). Bengaluru was the one city where the forest won
-(RMSE 3.26 vs 3.98, R² 0.549 vs 0.328).
+Delhi detail: Linear Regression R² **0.976** vs Random Forest R² 0.744
+(MAE 5.56 vs 18.44). Hyderabad was the one city where the forest won
+(RMSE 2.85 vs 3.51, R² 0.752 vs 0.622).
 
 ### Why Linear Regression wins on most cities here
 
 That is a real finding, not a bug, and it is worth saying out loud in an
 interview:
 
-- With only **7 days** of history the forest has ~150 training rows — far too
+- With only **7 days** of history the forest has ~130 training rows — far too
   few to learn the smooth response surface it is designed for.
 - A random forest **cannot extrapolate**: it predicts inside the range of
   targets it has seen. During a Delhi spike above 245 it can only repeat the
@@ -216,7 +224,7 @@ over time instead of guessing.
 
 ### Limitations (stated honestly, not hidden)
 
-- The test window is **38 rows (~1.5 days)**. A week of data is enough to build
+- The test window is **32 rows (~1.3 days)**. A week of data is enough to build
 the pipeline, not enough for a confident seasonal model.
 - This is a **1-hour-ahead** forecaster. The dashboard's 24-hour chart will use
 it recursively, and error compounds with distance.
@@ -255,11 +263,11 @@ Actual dry-run output on the real database:
 ```
 [DRY RUN] Nothing will be sent.
 URBANPULSE AIR QUALITY ALERT
-Generated: 2026-11-29 14:40 UTC
+Generated: 2026-11-29 15:18 UTC
 Threshold: AQI above 200
 
-Delhi      AQI 228  Poor         PM2.5  156.5 ug/m3
-           latest reading 2026-11-30T23:00:00Z
+Delhi      AQI 225  Poor         PM2.5  216.1 ug/m3
+           latest reading 2026-11-29T15:00:00Z
 
 1 of 6 tracked cities above the threshold.
 Source: Open-Meteo (free) | urbanpulse-3d
@@ -336,8 +344,8 @@ what Streamlit Community Cloud builds — has nothing to draw.
 
 ### The solution: one committed seed + cold-start provisioning
 
-`data/seed_readings.csv` (1,296 rows, 115 KB, six cities, 2026-11-22 →
-2026-11-30 UTC) is the only data file in Git. On the first page load
+`data/seed_readings.csv` (1,104 rows, 98 KB, six cities, 2026-11-22 00:00 →
+2026-11-29 15:00 UTC — observations only) is the only data file in Git. On the first page load
 `src/bootstrap.py`:
 
 1. sees the database is empty → loads the seed through the same Phase 2 loader
@@ -349,10 +357,11 @@ Measured in a genuinely empty folder (no database, no models):
 
 | Step | Result |
 |---|---|
-| seed rows loaded | 1,296 (6 cities, 0 rejected) |
+| seed rows loaded | 1,104 (6 cities, 0 rejected) |
 | models trained | 6 / 6, `metrics.json` rewritten |
-| Delhi model after retrain | linear regression, MAE **7.72** — identical to Phase 3 |
-| 3-hour forecast | 154.97 → 155.51 → 157.10 ug/m3 |
+| latest reading in the fresh container | 2026-11-29T15:00:00Z — never a forecast hour |
+| Delhi model after retrain | linear regression, MAE **5.56** — identical to Phase 3 |
+| 3-hour forecast | 225.32 → 222.22 → 206.97 ug/m3 |
 
 ```bash
 python -m src.bootstrap                 # what the hosted app runs on first load

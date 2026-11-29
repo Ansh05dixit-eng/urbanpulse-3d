@@ -22,6 +22,7 @@ Run:
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 
 import pandas as pd
 import pytest
@@ -412,3 +413,68 @@ def test_live_open_meteo_returns_real_city_data():
     assert frame["pm2_5"].notna().all()
     assert frame["time"].dt.tz is not None
     assert (frame["relative_humidity_2m"].between(0, 100)).all()
+    # Even against the real API, nothing may be stamped after the current hour.
+    assert frame["time"].max() <= ingest.current_hour_utc()
+
+
+# --------------------------------------------------------------------------
+# 7. Observations only - the API also returns forecast hours
+# --------------------------------------------------------------------------
+NOW = datetime(2026, 11, 29, 0, 30, tzinfo=timezone.utc)
+
+
+def test_current_hour_utc_floors_to_the_hour():
+    assert ingest.current_hour_utc(NOW) == pd.Timestamp("2026-11-29T00:00:00Z")
+
+
+def test_current_hour_utc_treats_a_naive_datetime_as_utc():
+    naive = datetime(2026, 11, 29, 0, 30)
+    assert ingest.current_hour_utc(naive) == pd.Timestamp("2026-11-29T00:00:00Z")
+
+
+def test_drop_future_rows_keeps_the_current_hour():
+    frame = pd.DataFrame(
+        {
+            "time": pd.date_range("2026-11-28T22:00", periods=5, freq="h", tz="UTC"),
+            "pm2_5": [1.0, 2.0, 3.0, 4.0, 5.0],
+        }
+    )
+
+    observed, dropped = ingest.drop_future_rows(frame, now=NOW)
+
+    assert len(observed) == 3, "22:00, 23:00 and the current hour 00:00 survive"
+    assert observed["time"].max() == pd.Timestamp("2026-11-29T00:00:00Z")
+    assert dropped == 2
+
+
+def test_drop_future_rows_handles_an_empty_frame():
+    observed, dropped = ingest.drop_future_rows(pd.DataFrame({"time": []}), now=NOW)
+    assert observed.empty
+    assert dropped == 0
+
+
+def test_fetch_city_discards_forecast_hours():
+    times = ["2026-11-28T22:00", "2026-11-28T23:00", "2026-11-29T00:00", "2026-11-29T12:00"]
+    session = FakeSession(
+        FakeResponse(200, air_quality_payload(times=times)),
+        FakeResponse(200, weather_payload(times=times)),
+    )
+
+    frame = ingest.fetch_city("Delhi", session=session, sleep=_no_sleep, now=NOW)
+
+    assert len(frame) == 3, "the 12:00 forecast hour must not reach the database"
+    report = frame.attrs["missing_report"]
+    assert report["dropped_future_hours"] == 1
+    assert report["cutoff"] == "2026-11-29T00:00:00Z"
+    assert (frame["time"] <= pd.Timestamp("2026-11-29T00:00:00Z")).all()
+
+
+def test_fetch_city_fails_when_the_api_returns_only_forecasts():
+    times = ["2026-11-29T12:00", "2026-11-29T13:00"]
+    session = FakeSession(
+        FakeResponse(200, air_quality_payload(times=times)),
+        FakeResponse(200, weather_payload(times=times)),
+    )
+
+    with pytest.raises(ingest.IngestError, match="forecasts only"):
+        ingest.fetch_city("Delhi", session=session, sleep=_no_sleep, now=NOW)

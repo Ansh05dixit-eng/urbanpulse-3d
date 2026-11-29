@@ -378,7 +378,7 @@ def get_latest_snapshot(connection: sqlite3.Connection) -> pd.DataFrame:
 
     ROW_NUMBER() OVER (PARTITION BY city_id ORDER BY observed_at DESC) numbers
     each city's rows newest-first, so ``rn = 1`` is simply "the latest".
-    Doing this in SQL avoids loading 1,296 rows to show 6 numbers.
+    Doing this in SQL avoids loading every stored row to show 6 numbers.
     """
     return _read(
         connection,

@@ -72,7 +72,10 @@ RETRY_BACKOFF = 2.0     # wait 2s, then 4s, then 8s between retries
 # How much history to download each run. 7 past days gives Phase 3 enough
 # rows to build lag features (we lose the first 24 hours to the lags).
 PAST_DAYS = 7
-FORECAST_DAYS = 2       # 48 hours of future rows, so tomorrow's run overlaps
+# We still ask for today so the request always reaches the current hour, but
+# ingestion drops every row stamped after it: forecast hours are predictions,
+# not measurements (see ingest.drop_future_rows).
+FORECAST_DAYS = 1
 
 # We ask the API for UTC timestamps and convert only for display.
 API_TIMEZONE = "UTC"

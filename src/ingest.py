@@ -18,6 +18,9 @@ DESIGN RULES (the ones interviewers ask about)
 3. Backoff doubles each attempt                  -> 2s, 4s, 8s (never hammer a free API).
 4. Bad values become missing, never fake data     -> PHYSICAL RANGES in config.py.
 5. Every repair is counted and reported           -> the "missing report" dict.
+6. Forecast hours never become measurements       -> drop_future_rows() cuts
+   the payload at the current hour, so "latest" and the alerts only ever see
+   observed air quality, never tomorrow's prediction.
 
 Run it manually:
     python -m src.ingest                       # all six cities
@@ -30,6 +33,7 @@ import argparse
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -262,6 +266,48 @@ def handle_missing_values(
 # --------------------------------------------------------------------------
 # 4. Per-city and batch downloads
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# 3b. Observations only - never forecast hours
+# --------------------------------------------------------------------------
+def current_hour_utc(now: datetime | None = None) -> pd.Timestamp:
+    """The newest timestamp that can still be an observation: this hour, on the hour.
+
+    Open-Meteo answers with past hours *plus* forecast hours (that is how the
+    same endpoint serves both products). A row stamped 20:00 is not a
+    measurement at 15:00 - it is a prediction, and treating it as measured air
+    quality would put tomorrow's guess on the dashboard, in the alert message
+    and in the training target. So every row after this cutoff is dropped.
+    """
+    moment = pd.Timestamp(now or datetime.now(timezone.utc))
+    if moment.tzinfo is None:
+        moment = moment.tz_localize("UTC")
+    return moment.tz_convert("UTC").floor("h")
+
+
+def drop_future_rows(
+    frame: pd.DataFrame,
+    *,
+    now: datetime | None = None,
+    time_column: str = "time",
+) -> tuple[pd.DataFrame, int]:
+    """Remove forecast hours; keep everything at or before the current hour.
+
+    Returns ``(observed_frame, number_of_rows_dropped)``. The count is reported
+    rather than hidden, because "we silently threw away half the payload" is
+    exactly the kind of thing that should show up in a log.
+    """
+    if frame.empty:
+        return frame, 0
+    if time_column not in frame.columns:
+        raise IngestError(f"frame has no '{time_column}' column to filter on")
+
+    cutoff = current_hour_utc(now)
+    stamps = pd.to_datetime(frame[time_column], utc=True, errors="coerce")
+    future = (stamps > cutoff) | stamps.isna()
+    observed = frame.loc[~future].reset_index(drop=True)
+    return observed, int(future.sum())
+
+
 def fetch_city(
     city: str,
     *,
@@ -269,12 +315,17 @@ def fetch_city(
     sleep: Callable[[float], None] = time.sleep,
     past_days: int = config.PAST_DAYS,
     forecast_days: int = config.FORECAST_DAYS,
+    now: datetime | None = None,
 ) -> pd.DataFrame:
     """Download, merge and clean the data for one city.
 
     Two HTTP calls are made (air quality + weather) and merged on the hour.
     An inner join is deliberate: a row must have BOTH pollution and weather,
     otherwise the Phase 3 model would train on half-empty features.
+
+    The result contains **observations only**: hours after ``now`` (default:
+    the real clock) are forecast values and are dropped here, once, so no
+    downstream phase can confuse a prediction with a measurement.
     """
     if city not in config.CITIES:
         raise IngestError(f"unknown city '{city}'; configured: {', '.join(config.CITIES)}")
@@ -317,6 +368,20 @@ def fetch_city(
     if clean.empty:
         raise IngestError(f"{city}: every row was missing {TARGET_COLUMN} after cleaning")
 
+    # Keep the current hour, drop everything after it (see current_hour_utc).
+    clean, dropped_future = drop_future_rows(clean, now=now)
+    report["dropped_future_hours"] = dropped_future
+    report["cutoff"] = current_hour_utc(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if dropped_future:
+        logger.info(
+            "%s: dropped %d forecast hours after %s",
+            city, dropped_future, report["cutoff"],
+        )
+    if clean.empty:
+        raise IngestError(
+            f"{city}: the API returned forecasts only, nothing at or before {report['cutoff']}"
+        )
+
     clean.insert(0, "city", city)
     clean.insert(1, "latitude", meta["lat"])
     clean.insert(2, "longitude", meta["lon"])
@@ -343,6 +408,7 @@ def ingest_all(
     sleep: Callable[[float], None] = time.sleep,
     past_days: int = config.PAST_DAYS,
     forecast_days: int = config.FORECAST_DAYS,
+    now: datetime | None = None,
 ) -> tuple[pd.DataFrame, list[CityResult]]:
     """Download every city, isolating failures.
 
@@ -362,6 +428,7 @@ def ingest_all(
                 sleep=sleep,
                 past_days=past_days,
                 forecast_days=forecast_days,
+                now=now,
             )
         except IngestError as exc:
             logger.error("%s: ingestion failed - %s", name, exc)
