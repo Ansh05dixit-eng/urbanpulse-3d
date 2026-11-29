@@ -1,15 +1,80 @@
-# UrbanPulse 2.0 (3D)
+# UrbanPulse — a live air-quality forecaster with a 3D dashboard
 
-Live Indian city air-quality (AQI) forecaster, email alerting and interactive
-3D WebGL dashboard. 100% Python, 100% free stack.
+Hourly air-quality and weather data for six Indian cities is pulled from a free
+public API, stored in SQLite, turned into a per-city PM2.5 model, mailed out as
+an alert when the air turns hazardous, and served through an interactive 3D
+dashboard. **100% Python, ₹0 budget, no API keys.**
 
-> **Status: Phases 1-5 complete, Phase 6 deployment prepared.** Ingestion,
-> SQLite, the forecaster, 6-hourly email alerts, the 3D dashboard, and the
-> cold-start bootstrap that lets a fresh container host itself. This README
-> becomes the recruiter-ready version in Phase 7 (architecture diagram,
-> measured metrics, 3D screenshots).
+![The UrbanPulse dashboard](docs/screenshots/dashboard-full.png)
 
-## Planned stack (all free / open-source)
+<sub>Extruded 3D AQI columns on a CARTO basemap, a Plotly 3D weather cloud,
+a measured-vs-forecast chart and a city ranking — every number on screen is read
+from SQLite, nothing is hard-coded.</sub>
+
+> **Status:** phases 1–6 complete and verified (ingestion → SQLite → models →
+> 6-hourly GitHub Action with email alerts → 3D dashboard → cold-start
+> provisioning), 204 tests passing. Phase 7 is this page: architecture,
+> measured numbers, screenshots. The hosted deploy is prepared and waiting on
+> one click — see [Phase 6](#phase-6--deployment-streamlit-community-cloud).
+
+## What this project demonstrates
+
+| Skill | Where to look | The evidence |
+|---|---|---|
+| Data ingestion and validation | `src/ingest.py` | 1,104 hourly rows for 6 cities; range checks; rows stamped after the current hour are dropped so a *forecast* can never masquerade as a *measurement* |
+| Relational schema design | `src/db.py` | Normalised `cities` / `readings` / `ingest_runs` / `alerts_sent`, `UNIQUE(city_id, observed_at)` for idempotent reruns, cross-city analytics in plain SQL |
+| Feature engineering without leakage | `src/features.py` | 18 features (lags 1–24h, rolling means, differences, weather, cyclical hour); every one built with `shift(+n)`, guarded by 25 tests |
+| Model selection with a real baseline | `src/train.py` | Linear Regression vs Random Forest vs naive persistence, time-ordered split, per-city winner published in `models/metrics.json` |
+| Automation | `.github/workflows/pipeline.yml` | Cron every 6 hours: ingest → load → train → threshold check → email → cache the database and models |
+| Alerting with restraint | `src/alerts.py` | AQI > 200, one email per city per 6 hours, `--dry-run` and `--simulate-aqi` for rehearsal, SMTP through the Python standard library |
+| 3D visualisation | `app.py` | PyDeck WebGL extruded columns, Plotly 3D scatter, CSS 3D KPI cards, CSV export |
+| Deployment thinking | `src/bootstrap.py` | A hosted container with no database trains itself in ~12 s from a committed 98 KB seed |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    API["Open-Meteo<br/>air quality + weather<br/>free, no key"] --> ING["src/ingest.py<br/>validate + drop future hours"]
+    ING --> DB[("SQLite<br/>cities, readings,<br/>ingest_runs, alerts_sent")]
+    DB --> FEAT["src/features.py<br/>18 causal features"]
+    FEAT --> TRAIN["src/train.py<br/>LR vs RF vs persistence"]
+    TRAIN --> MODELS["models/pm25_*.joblib<br/>metrics.json"]
+    DB --> ALERT["src/alerts.py<br/>AQI > 200, 6h cooldown"]
+    ALERT --> MAIL["email over SMTP"]
+    MODELS --> APP["app.py<br/>Streamlit dashboard"]
+    DB --> APP
+    APP --> MAP["PyDeck 3D map"]
+    APP --> CLOUD["Plotly 3D cloud"]
+    APP --> FC["src/forecast.py<br/>24h recursive forecast"]
+    CRON["GitHub Actions<br/>cron 0 */6 * * *"] -.-> ING
+    CRON -.-> DB
+    BOOT["src/bootstrap.py<br/>cold start"] -.-> DB
+    BOOT -.-> MODELS
+```
+
+The full walk-through — what each hop does and *why* it exists, plus the three
+decisions reviewers always ask about — is in
+[`docs/architecture.md`](docs/architecture.md).
+
+## Measured results
+
+1-hour-ahead PM2.5 forecasts on the untouched last 20% of the timeline
+(32 test rows per city), taken from `models/metrics.json`:
+
+| City | Model | MAE | RMSE | R² | Naive persistence MAE | Better by |
+|---|---|---|---|---|---|---|
+| Delhi | Linear Regression | **5.56** | 7.00 | 0.976 | 26.75 | **79.7%** |
+| Mumbai | Linear Regression | **3.92** | 6.97 | 0.779 | 5.66 | 24.7% |
+| Pune | Linear Regression | **2.01** | 2.34 | 0.932 | 3.53 | 51.8% |
+| Bengaluru | Linear Regression | **1.59** | 2.79 | 0.862 | 4.20 | 55.1% |
+| Chennai | Linear Regression | **2.51** | 3.62 | 0.549 | 2.98 | 22.2% |
+| Hyderabad | Random Forest | **2.34** | 2.85 | 0.752 | 2.58 | 15.1% |
+
+Errors in µg/m³ of PM2.5. The comparison is deliberate: beating a persistence
+baseline is the only claim that means anything, and the model that *loses* is
+kept in `metrics.json` next to the one that wins.
+
+## Stack (all free / open-source)
 
 | Layer | Tool |
 |---|---|
@@ -25,6 +90,7 @@ Live Indian city air-quality (AQI) forecaster, email alerting and interactive
 ```
 urbanpulse-3d/
 ├── .github/workflows/   # scheduled automation        (Phase 4)
+├── docs/                # architecture diagram + screenshots  (Phase 7)
 ├── data/                # SQLite + reports (git-ignored) + committed seed CSV
 ├── models/              # trained model artifacts      (git-ignored)
 ├── scripts/             # setup + one-off run helpers
@@ -40,12 +106,12 @@ urbanpulse-3d/
 ├── tests/
 │   ├── conftest.py      # puts the project root on sys.path
 │   ├── test_ingest.py   # 33 offline tests + 1 opt-in live test
-│   ├── test_db.py       # 33 tests: schema, dedupe, analytics
+│   ├── test_db.py       # 40 tests: schema, dedupe, analytics, self-heal
 │   ├── test_features.py # 25 tests: lags, leakage guards, time split
 │   ├── test_train.py    # 22 tests: metrics maths, training, artifacts
 │   ├── test_alerts.py   # 55 tests: threshold, cooldown, email, workflow
 │   ├── test_forecast.py # 13 tests: rebuilt features, recursion, clipping
-│   └── test_bootstrap.py# 15 tests: seed export, cold start, live refresh
+│   └── test_bootstrap.py# 16 tests: seed export, cold start, live refresh, heal
 ├── .github/workflows/pipeline.yml   # 6-hourly ingest -> load -> train -> alert
 ├── .env.example         # which secrets to create (never commit .env)
 ├── .streamlit/          # committed dark theme for the dashboard
@@ -413,6 +479,61 @@ to prove it on demand.
 No secrets are needed to deploy: the dashboard only reads, and email sending
 happens in the GitHub Action. The container filesystem is ephemeral, so after a
 reboot the app repeats the cold start — which is why the seed is committed.
+
+## Phase 7 — the recruiter-ready version (done)
+
+What changed in this phase, and why each piece exists:
+
+| Addition | File | Why it belongs in a portfolio README |
+|---|---|---|
+| Architecture diagram | `docs/architecture.md` + the Mermaid block above | A reviewer should not have to open seven files to understand the system |
+| Measured-results table | this README, from `models/metrics.json` | Every number is traceable to a JSON file the pipeline writes |
+| Screenshots | `docs/screenshots/` | Proves the thing runs, and that the 3D claim is literal |
+| Resume bullets | this README | The claims are the same sentences as the measurements, so they survive an interview |
+| Readable map columns | `app.py` | At the original radius and zoom the six columns read as dots; `radius` 24 km → 52 km, `elevation_scale` 1 → 4.5, zoom 3.9 → 4.5, pitch 52° → 60° makes the height legible without distorting the geography |
+
+Screenshots are captures of the running app (`streamlit run app.py`) at 1440 px
+wide, saved as `dashboard-hero.png` (first screen) and `dashboard-full.png` (the
+whole page).
+
+## Resume bullets (measured, not estimated)
+
+- Built an end-to-end Python data pipeline (Open-Meteo → SQLite → scikit-learn →
+  Streamlit) forecasting hourly PM2.5 for six Indian cities: 1-hour-ahead MAE
+  **1.59–5.56 µg/m³** over an untouched time-based test window, **79.7% better
+  than naive persistence in Delhi**.
+- Engineered 18 causal features (lags 1–24 h, rolling means, weather, cyclical
+  hour) and enforced no-leakage by construction, with 25 tests dedicated to it.
+- Scheduled 6-hourly ingestion, retraining and threshold alerting with GitHub
+  Actions, persisting the database and models through the Actions cache; email
+  alerts over SMTP with a per-city 6-hour cooldown and a dry-run mode.
+- Shipped an interactive 3D dashboard (PyDeck WebGL columns + Plotly 3D cloud)
+  with a recursive 24-hour forecast; the hosted demo cold-starts itself in about
+  12 seconds from a committed 98 KB seed.
+- Wrote **204 automated tests** (pytest) covering ingestion validation, schema
+  and dedupe, feature causality, metric maths, alert cooldown, forecast
+  recursion and cold-start behaviour.
+
+## Limitations (stated, not hidden)
+
+- Seven days of data makes a 1-hour horizon honest. The 24-hour curve feeds the
+  model its own predictions and holds weather constant, so the page labels the
+  far end a trend rather than a promise.
+- Delhi's 79.7% flatters itself a little: persistence collapses when a
+  pollutant swings hard. The absolute error (5.56 µg/m³) is the number to
+  quote.
+- Random Forest wins only in Hyderabad. With ~127 training rows per city, a
+  tree ensemble mostly memorises noise — which is exactly why the baseline is
+  in the table.
+- Alerts need a Gmail app password in GitHub secrets; the hosted app is
+  read-only and never sends mail.
+- SQLite is right for one writer. A second writer means Postgres.
+
+## What I would build next
+
+- One model per horizon and a comparison against the recursive approach.
+- Persist forecast errors back into SQLite so drift becomes visible.
+- City-level feature: neighbour-city PM2.5 as an upstream smoke signal.
 
 ## Data source
 
