@@ -111,7 +111,8 @@ urbanpulse-3d/
 │   ├── test_train.py    # 22 tests: metrics maths, training, artifacts
 │   ├── test_alerts.py   # 55 tests: threshold, cooldown, email, workflow
 │   ├── test_forecast.py # 13 tests: rebuilt features, recursion, clipping
-│   └── test_bootstrap.py# 16 tests: seed export, cold start, live refresh, heal
+│   ├── test_bootstrap.py# 16 tests: seed export, cold start, live refresh, heal
+│   └── test_acceptance.py# 9 tests: empty container -> rendered page, deploy contract
 ├── .github/workflows/pipeline.yml   # 6-hourly ingest -> load -> train -> alert
 ├── .env.example         # which secrets to create (never commit .env)
 ├── .streamlit/          # committed dark theme for the dashboard
@@ -253,7 +254,7 @@ Real results from the 1,104-row load:
 ```bash
 python -m src.train                     # train all six cities -> models/
 python -m src.train --cities Delhi      # one city
-python -m pytest                        # 196 tests, 1 skipped
+python -m pytest                        # 213 tests, 1 skipped
 ```
 
 ### The two rules that make the score honest
@@ -480,6 +481,28 @@ No secrets are needed to deploy: the dashboard only reads, and email sending
 happens in the GitHub Action. The container filesystem is ephemeral, so after a
 reboot the app repeats the cold start — which is why the seed is committed.
 
+### After you deploy: the five-minute check
+
+A finished build is not the same thing as a working page. Open the app URL in
+an **incognito** window (no cache, no session) and confirm, in this order:
+
+| # | What to look at | Pass looks like |
+|---|---|---|
+| 1 | First load | a spinner saying it is seeding and training, then the hero — 10-30 s once, then instant |
+| 2 | The blue info box | "Cold start: SQLite was empty, so 1,104 readings were loaded ..." |
+| 3 | The map | six extruded columns on a dark map; dragging rotates it, scrolling zooms |
+| 4 | KPI cards | worst city, cleanest city, 7-day mean PM2.5, cities over AQI 200 |
+| 5 | Forecast city dropdown | all six cities, and the dashed line changes with each |
+| 6 | Forecast horizon slider | 6 → 48 changes the panel title and the number of dashed points |
+| 7 | Alert simulator → "Read the database (dry run)" | a plain-text email body, or "no city is above this threshold" |
+| 8 | Download CSV | a file with 6 rows and 18 columns that opens in Excel |
+| 9 | Sidebar → "Fetch live data + retrain" | a green "added N readings" note (this one really calls Open-Meteo) |
+| 10 | The accuracy expander | six cities with MAE/RMSE and a generated timestamp from today's cold start |
+
+If step 1 shows a red error instead, read it: the message names the file that is
+missing. If the URL opens but the map stays blank, the page is usually still
+training — wait, then press **Refresh from SQLite**.
+
 ## Phase 7 — the recruiter-ready version (done)
 
 What changed in this phase, and why each piece exists:
@@ -496,6 +519,40 @@ Screenshots are captures of the running app (`streamlit run app.py`) at 1440 px
 wide, saved as `dashboard-hero.png` (first screen) and `dashboard-full.png` (the
 whole page).
 
+## Phase 8 — tester pass (done)
+
+A suite that runs the deployment, not just the modules.
+`tests/test_acceptance.py` rebuilds a Streamlit Cloud container in a temporary
+folder — `src/`, `app.py`, `data/seed_readings.csv`,
+`.streamlit/config.toml`, and nothing else — then drives the real `app.py`
+through Streamlit's own headless test runner (`streamlit.testing.v1.AppTest`)
+and audits the files Git actually ships.
+
+What it covers: the committed seed can rebuild the database; `requirements.txt`
+is exactly pinned; the theme is committed and secret-free; Git tracks no `.env`,
+database or model binary; an empty container seeds 1,104 rows and trains six
+models, then is idempotent; the first page load renders the map, both 3D charts,
+the six-row ranking and the accuracy captions; every dropdown, slider and
+simulator path can be exercised; a missing seed explains itself.
+
+Three real defects it found, all fixed in this phase:
+
+| Defect | Symptom | Fix |
+|---|---|---|
+| The alert simulator never had a PM2.5 | every rehearsal email printed `PM2.5 n/a` | it now asks for a PM2.5, defaulted to that city's newest measured value, and passes it to `candidate_from_reading()` |
+| Silent cold start | the first cloud visit looked frozen for 10-30 s (the spinner was switched off) | `st.cache_resource(show_spinner=...)` now narrates seeding and training |
+| Raw traceback when the seed is missing | a misconfigured deployment showed a Python stack trace | `BootstrapError` is caught and turned into an error naming the file to commit |
+
+The hero copy was corrected too: the 6-hourly GitHub Action rebuilds the
+pipeline and its cached database, but the hosted container cannot read that
+cache — so the page now says it starts from the committed snapshot and can pull
+today's hours live on demand, which is what actually happens.
+
+```bash
+python -m pytest tests/test_acceptance.py -v   # 9 deployment checks, ~30 s
+python -m pytest                               # 213 passed, 1 skipped, ~105 s
+```
+
 ## Resume bullets (measured, not estimated)
 
 - Built an end-to-end Python data pipeline (Open-Meteo → SQLite → scikit-learn →
@@ -510,9 +567,11 @@ whole page).
 - Shipped an interactive 3D dashboard (PyDeck WebGL columns + Plotly 3D cloud)
   with a recursive 24-hour forecast; the hosted demo cold-starts itself in about
   12 seconds from a committed 98 KB seed.
-- Wrote **204 automated tests** (pytest) covering ingestion validation, schema
+- Wrote **213 automated tests** (pytest) covering ingestion validation, schema
   and dedupe, feature causality, metric maths, alert cooldown, forecast
-  recursion and cold-start behaviour.
+  recursion and cold-start behaviour, including a deployment acceptance suite
+  that rebuilds an empty Streamlit Cloud container and drives the real page
+  headlessly.
 
 ## Limitations (stated, not hidden)
 

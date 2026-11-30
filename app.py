@@ -204,7 +204,9 @@ def load_metrics() -> dict:
     return train.load_metrics()
 
 
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(
+    show_spinner="First load: seeding SQLite and training six models (10-30 s) ..."
+)
 def load_bootstrap() -> dict:
     """One-time cold-start provisioning, kept for the life of the process.
 
@@ -306,15 +308,29 @@ st.markdown(
         <h1>UrbanPulse &mdash; Air quality command centre</h1>
         <p>
             Six Indian cities, hourly PM2.5, weather and a machine-learning
-            forecast, refreshed every 6 hours by a scheduled GitHub Action.
-            Every number below is read straight from SQLite.
+            forecast. A scheduled GitHub Action rebuilds the pipeline every
+            6 hours; this page starts from a committed snapshot and can pull
+            today's hours live from Open-Meteo on demand. Every number below
+            is read straight from SQLite - none is typed by hand.
         </p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-setup = load_bootstrap()
+try:
+    setup = load_bootstrap()
+except bootstrap.BootstrapError as exc:
+    # The one failure a deployment can cause by itself: the committed seed CSV
+    # was never committed (or was deleted). Show the reason and the fix, not a
+    # raw Python traceback in front of a recruiter.
+    st.error(
+        "Cold start could not provision the database.\n\n"
+        f"Reason: {exc}\n\n"
+        "Fix: commit `data/seed_readings.csv` (see `python -m src.bootstrap --export`)."
+    )
+    st.stop()
+
 snapshot, kpis, cloud, last_run, alerts_sent, rolling = load_dashboard(window_hours)
 
 # --------------------------------------------------------------------------
@@ -642,12 +658,22 @@ with st.expander("Open the simulator", expanded=False):
                     + ", ".join(f"{item['city']} ({item['reason']})" for item in suppressed)
                 )
     else:
-        sim_col_a, sim_col_b = st.columns(2)
+        sim_col_a, sim_col_b, sim_col_c = st.columns(3)
         sim_city = sim_col_a.selectbox("City", list(config.CITIES), key="sim_city")
         sim_aqi = sim_col_b.number_input("Simulated AQI", 0, 500, 285, 5)
+        # A real alert email always carries the PM2.5 measured with the AQI.
+        # A bare AQI has no PM2.5, and hard-coding None printed "n/a" in every
+        # rehearsal - which looks broken. Ask for the PM2.5 too, defaulted to
+        # that city's newest measured value so one click already looks real.
+        measured_pm25 = snapshot.loc[snapshot["city"] == sim_city, "pm2_5"]
+        default_pm25 = float(measured_pm25.iloc[0]) if len(measured_pm25) else 0.0
+        default_pm25 = min(max(default_pm25, 0.0), 1000.0)
+        sim_pm25 = sim_col_c.number_input(
+            "Simulated PM2.5 (ug/m3)", 0.0, 1000.0, round(default_pm25, 1), 1.0
+        )
         if st.button("Build the simulated alert"):
             candidate = alerts.candidate_from_reading(
-                sim_city, db.utc_now_iso(), float(sim_aqi), None
+                sim_city, db.utc_now_iso(), float(sim_aqi), float(sim_pm25)
             )
             st.code(
                 alerts.build_alert_text(
@@ -657,8 +683,9 @@ with st.expander("Open the simulator", expanded=False):
             )
 
     st.caption(
-        "Sending for real happens only in the GitHub Action, using repository "
-        "secrets over SMTP. No password exists in this app or in the repo."
+        "The AQI and PM2.5 above are the values you supplied - a rehearsal, not "
+        "a measurement. Sending for real happens only in the GitHub Action, "
+        "using repository secrets over SMTP; no password exists in this app."
     )
 
 # --------------------------------------------------------------------------
